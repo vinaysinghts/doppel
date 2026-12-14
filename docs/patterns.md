@@ -61,8 +61,11 @@ changes a pattern.
 - **Where:** `dupes.Find`: a producer sends candidates on `jobs`, N workers
   hash, results come back on `results` ([architecture §4](architecture.md)).
 - **Why:** bounded parallelism. N workers means at most N open files and N
-  buffers, whatever the file count. Measured: 2x on 2 cores, flat past 4
+  buffers, whatever the file count. Measured on a real 122 GiB folder:
+  near-linear to 4 workers, flat from 8 to 18 at ~13 GB/s
   ([ADR 0004](decisions/0004-worker-pool-and-buffer-reuse.md)).
+- **Lesson:** more workers only help while the CPU is the bottleneck. Find the
+  knee by measuring, then stop adding.
 - **Rejected:** a goroutine per file (unbounded open files and memory).
 
 ### Single writer (share memory by communicating)

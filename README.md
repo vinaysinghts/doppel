@@ -73,13 +73,23 @@ first Week 2 task. Re-run on your own laptop and record your numbers here.
 
 Buffer reuse alone was 9x; workers added 2x on 2 cores. Details: [ADR 0004](docs/decisions/0004-worker-pool-and-buffer-reuse.md).
 
+**Real folder** (Downloads, 122.4 GiB, 18-CPU Mac, warm cache):
+
+| Workers | 1 | 2 | 4 | 8 | 18 |
+| --- | --- | --- | --- | --- | --- |
+| Total | 52.7 s | 27.5 s | 14.8 s | 10.0 s | 10.0 s |
+| GB/s | 2.49 | 4.78 | 8.92 | 13.18 | 13.17 |
+
+Near-linear to 4 workers, flat from 8: the CPU stops being the limit at ~13 GB/s.
+
 ## Week 2 checklist
 
 - [x] Exclude hardlinks ([ADR 0003](docs/decisions/0003-exclude-hardlinks.md))
 - [x] Reuse read buffers; re-measure allocations
 - [x] Worker pool for hashing; benchmark 1 / 2 / 4 / 8 workers
 - [x] `context` cancellation on Ctrl-C, goroutine-leak test
-- [ ] Rerun Downloads at 1 / 2 / 4 / 8 workers to find where the SSD becomes the limit
+- [x] Rerun Downloads at 1 / 2 / 4 / 8 / 18 workers: knee at 8 (~13 GB/s, warm cache)
+- [ ] Same sweep with a cold cache (`sudo purge` before each run) to find the SSD limit
 - [ ] Partial hash (first 4 KiB): only if the jq count shows many non-duplicate candidates
 - [ ] Profile with `go test -cpuprofile` and `pprof`
 - [ ] FastCDC chunking and dedupe ratio: whole-file vs fixed vs content-defined

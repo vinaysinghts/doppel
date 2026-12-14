@@ -42,8 +42,36 @@ per worker gives the same reuse with less code.
 - Data was in the page cache, so this measures CPU, not disk. **Rerun on the
   real Downloads folder** to find where the SSD becomes the limit.
 
+## Real-folder results (14 Dec 2026)
+
+Downloads folder: 10,597 files, 8,277 candidates, 122.4 GiB (131.4 GB) hashed.
+18-CPU Mac laptop, warm page cache (folder read in earlier runs).
+
+| Workers | Total | Throughput | Speedup vs 1 | Per worker |
+| --- | --- | --- | --- | --- |
+| 1 | 52.7 s | 2.49 GB/s | 1.0x | 2.49 GB/s |
+| 2 | 27.5 s | 4.78 GB/s | 1.9x | 2.39 GB/s |
+| 4 | 14.8 s | 8.92 GB/s | 3.6x | 2.23 GB/s |
+| 8 | 10.0 s | 13.18 GB/s | 5.3x | 1.65 GB/s |
+| 18 (default) | 10.0 s | 13.17 GB/s | 5.3x | 0.73 GB/s |
+
+- **1-4 workers: near-linear.** Each worker hashes ~2.2-2.5 GB/s, matching one
+  core of hardware-accelerated SHA-256. CPU-bound.
+- **Knee at 8: no gain from 8 to 18.** 13.2 GB/s is above what laptop SSDs read,
+  so data came from the page cache. Likely ceiling: the kernel copying cached
+  pages into user buffers (memory bandwidth), and/or only some of the 18 cores
+  being performance cores. Predictions made before the run (1 worker ~55 s,
+  2 workers ~28 s) held within 5%.
+- **Not yet measured:** cold cache (`sudo purge` before each run). Expect the
+  knee to move left, to wherever the SSD saturates.
+- **Week 1 vs Week 2 on this folder:** 78.6 s (first run, likely colder cache)
+  vs 10.0 s. The fair warm-vs-warm comparison is 1 worker at 52.7 s, since that
+  isolates buffer reuse from the cache effect.
+
 ## Consequences
-- Default workers = number of CPUs. Spinning disks may want fewer (seeks).
+- Default workers = number of CPUs. On this machine 8 performs the same as 18,
+  so the default wastes 10 MiB of buffers but costs no speed. Kept for now;
+  revisit if cold-cache runs show more workers hurting (seek-bound disks would).
 - Results arrive in any order, so paths and groups are sorted after collection.
 - `Find` now takes a `context.Context` and returns `ctx.Err()`, with partial
   results, when cancelled.

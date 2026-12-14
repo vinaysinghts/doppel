@@ -188,8 +188,10 @@ flowchart LR
 ```
 
 Peak buffer memory is now workers × 1 MiB, independent of file count.
-Next measurement: the real Downloads folder at 1/2/4/8 workers, to find where
-the SSD (not the CPU) becomes the limit.
+Real folder (122.4 GiB, warm cache): 1 worker 52.7 s, 4 workers 14.8 s,
+8 workers 10.0 s, 18 workers 10.0 s. Throughput flattens at ~13 GB/s from 8
+workers: past that point the CPU is no longer the bottleneck. Cold-cache run
+pending to locate the SSD ceiling.
 
 ---
 
