@@ -5,6 +5,7 @@ finder, a content-defined chunking engine, an S3-compatible API, a Kubernetes
 operator, and a RAG layer on top.
 
 Architecture diagrams, updated every week: [docs/architecture.md](docs/architecture.md)
+Patterns in use and why: [docs/patterns.md](docs/patterns.md)
 
 ## dupfind (Week 1)
 
@@ -53,7 +54,7 @@ first Week 2 task. Re-run on your own laptop and record your numbers here.
 - [x] Table-driven tests, race detector, baseline benchmark
 - [x] Decision records in `docs/decisions/`
 - [ ] Run on a real photo folder; record file count, time, duplicates found
-- [ ] Decide on hardlinks (see open questions)
+- [x] Decide on hardlinks: excluded during the walk ([ADR 0003](docs/decisions/0003-exclude-hardlinks.md))
 
 ## Week 2 (next)
 
@@ -65,8 +66,6 @@ first Week 2 task. Re-run on your own laptop and record your numbers here.
 
 ## Open questions
 
-- **Hardlinks:** two paths to the same inode look like duplicates but deleting one
-  frees nothing. Detect via `(device, inode)` from `syscall.Stat_t`?
 - **Files changing mid-scan:** size at walk time may differ from size at hash time.
   Compare bytes read against the walked size and drop mismatches?
 - **Hash choice:** SHA-256 is stdlib and hardware-accelerated on most CPUs; BLAKE3 is

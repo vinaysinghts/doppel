@@ -47,6 +47,41 @@ func TestWalk(t *testing.T) {
 	}
 }
 
+func TestWalkSkipsHardlinks(t *testing.T) {
+	root := t.TempDir()
+	orig := filepath.Join(root, "a.txt")
+	mustWrite(t, orig, "same bytes")
+	mustWrite(t, filepath.Join(root, "copy.txt"), "same bytes") // a real copy: separate inode
+	for _, name := range []string{"b.txt", filepath.Join("sub", "c.txt")} {
+		link := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(orig, link); err != nil {
+			t.Skipf("hardlinks not supported here: %v", err)
+		}
+	}
+
+	res, err := Walk(root, Options{MinSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, f := range res.Files {
+		rel, _ := filepath.Rel(root, f.Path)
+		got[rel] = true
+	}
+	// WalkDir visits in lexical order, so a.txt is the path kept; b.txt and
+	// sub/c.txt are the same inode and must be skipped. copy.txt is a genuine
+	// duplicate on its own inode and must stay.
+	if len(got) != 2 || !got["a.txt"] || !got["copy.txt"] {
+		t.Fatalf("files = %v, want a.txt and copy.txt", got)
+	}
+	if len(res.Hardlinks) != 2 {
+		t.Fatalf("hardlinks = %v, want 2", res.Hardlinks)
+	}
+}
+
 func TestWalkMissingRoot(t *testing.T) {
 	if _, err := Walk(filepath.Join(t.TempDir(), "nope"), Options{}); err == nil {
 		t.Fatal("want error for missing root")

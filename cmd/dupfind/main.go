@@ -52,17 +52,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		for _, e := range errs {
 			fmt.Fprintf(stderr, "skipped: %v\n", e)
 		}
+		for _, h := range sc.Hardlinks {
+			fmt.Fprintf(stderr, "hardlink ignored: %s\n", h)
+		}
 	}
 
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(struct {
-			Groups  []dupes.Group `json:"groups"`
-			Stats   dupes.Stats   `json:"stats"`
-			Skipped int           `json:"skipped"`
-			Millis  int64         `json:"millis"`
-		}{res.Groups, res.Stats, len(errs), total.Milliseconds()})
+			Groups    []dupes.Group `json:"groups"`
+			Stats     dupes.Stats   `json:"stats"`
+			Skipped   int           `json:"skipped"`
+			Hardlinks int           `json:"hardlinks_ignored"`
+			Millis    int64         `json:"millis"`
+		}{res.Groups, res.Stats, len(errs), len(sc.Hardlinks), total.Milliseconds()})
 		return 0
 	}
 
@@ -77,8 +81,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "\n%d files scanned, %d size-matched candidates, %d hashed (%s read)\n",
 		s.FilesScanned, s.Candidates, s.Hashed, human(s.BytesHashed))
 	fmt.Fprintf(stdout, "%d duplicate groups, %s recoverable\n", s.Groups, human(s.WastedBytes))
-	fmt.Fprintf(stdout, "walk %v, total %v, %d skipped\n",
-		scanDur.Round(time.Millisecond), total.Round(time.Millisecond), len(errs))
+	fmt.Fprintf(stdout, "walk %v, total %v, %d skipped, %d hardlinks ignored\n",
+		scanDur.Round(time.Millisecond), total.Round(time.Millisecond), len(errs), len(sc.Hardlinks))
 	return 0
 }
 

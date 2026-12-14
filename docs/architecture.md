@@ -5,6 +5,7 @@ Updated every week with the code. Each section says what is **built** and what i
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 2 | Walk skips extra paths to the same (device, inode): hardlinks excluded before hashing |
 | 1 | `dupfind`: single-threaded walk → size filter → SHA-256 → group |
 
 ---
@@ -68,7 +69,7 @@ expensive step (reading file contents).
 ```mermaid
 flowchart TD
     root["Root folder (string)"]
-    walk["scan.Walk<br/>WalkDir, regular files only, size >= min"]
+    walk["scan.Walk<br/>WalkDir, regular files only, size >= min<br/>skip extra hardlinks (week 2)"]
     files["[]scan.File<br/>Path + Size"]
     bysize["dupes.BySize<br/>drop sizes held by one file"]
     cands["map[int64][]scan.File<br/>size → candidates"]
@@ -163,5 +164,5 @@ so Week 2 adds a worker pool and measures where the disk becomes the limit.
 
 ## Open questions (shown nowhere above yet)
 
-- **Hardlinks and APFS clones** appear as duplicates but deleting one frees no space.
+- **APFS clones and reflinks** appear as duplicates but share blocks, so deleting one may free little. (Hardlinks: solved in week 2, [ADR 0003](decisions/0003-exclude-hardlinks.md).)
 - **Files changing mid-scan**: size at walk time can differ from size at hash time.
