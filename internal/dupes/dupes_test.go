@@ -123,8 +123,8 @@ func TestFind(t *testing.T) {
 func TestFindHashErrorIsNotFatal(t *testing.T) {
 	files := []scan.File{{Path: "a", Size: 5}, {Path: "b", Size: 5}, {Path: "gone", Size: 5}}
 	stub := func() HashFunc {
-		return func(_ context.Context, p string) (string, int64, error) {
-			if p == "gone" {
+		return func(_ context.Context, f scan.File) (string, int64, error) {
+			if f.Path == "gone" {
 				return "", 0, os.ErrNotExist // file deleted between walk and hash
 			}
 			return "same", 5, nil
@@ -142,11 +142,59 @@ func TestFindHashErrorIsNotFatal(t *testing.T) {
 	}
 }
 
+func TestFindSkipsChangedFiles(t *testing.T) {
+	files := []scan.File{{Path: "a", Size: 5}, {Path: "b", Size: 5}, {Path: "edited", Size: 5}}
+	stub := func() HashFunc {
+		return func(_ context.Context, f scan.File) (string, int64, error) {
+			if f.Path == "edited" {
+				return "", 5, fmt.Errorf("while reading: %w", scan.ErrChanged)
+			}
+			return "same", 5, nil
+		}
+	}
+	res, err := Find(context.Background(), files, Options{Workers: 2, NewHash: stub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "edited" would hash to "same" if it were trusted; it must not join the group.
+	if len(res.Groups) != 1 || len(res.Groups[0].Paths) != 2 {
+		t.Fatalf("want one group of a, b; got %+v", res.Groups)
+	}
+	if res.Stats.Changed != 1 || len(res.Changed) != 1 || res.Changed[0] != "edited" {
+		t.Fatalf("changed = %d %v, want 1 [edited]", res.Stats.Changed, res.Changed)
+	}
+	if len(res.Errors) != 0 {
+		t.Fatalf("a changed file is skipped, not an error; got %v", res.Errors)
+	}
+}
+
+// TestFindRealFileChangedAfterWalk uses the real walk and hasher end to end.
+func TestFindRealFileChangedAfterWalk(t *testing.T) {
+	root := writeTree(t, map[string]string{"a": "hello", "b": "hello", "c": "hello"})
+	sc, err := scan.Walk(root, scan.Options{MinSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Edit c after the walk recorded its state, keeping size and content
+	// identical but bumping mtime: still a change the scan must not trust.
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(root, "c"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Find(context.Background(), sc.Files, Options{Workers: 2, NewHash: realHash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Groups) != 1 || len(res.Groups[0].Paths) != 2 || res.Stats.Changed != 1 {
+		t.Fatalf("groups = %+v, changed = %v; want group [a b] and c skipped", res.Groups, res.Changed)
+	}
+}
+
 func TestFindOneHasherPerWorker(t *testing.T) {
 	var made atomic.Int32
 	newHash := func() HashFunc {
 		made.Add(1)
-		return func(context.Context, string) (string, int64, error) { return "h", 1, nil }
+		return func(context.Context, scan.File) (string, int64, error) { return "h", 1, nil }
 	}
 	files := make([]scan.File, 50)
 	for i := range files {
@@ -169,7 +217,7 @@ func TestFindCancelStopsAndLeaksNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	started := make(chan struct{}, 100)
 	slow := func() HashFunc {
-		return func(ctx context.Context, _ string) (string, int64, error) {
+		return func(ctx context.Context, _ scan.File) (string, int64, error) {
 			started <- struct{}{}
 			<-ctx.Done() // behaves like a huge file: only cancellation ends it
 			return "", 0, ctx.Err()

@@ -5,6 +5,7 @@ Updated every week with the code. Each section says what is **built** and what i
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 2 | Walk records each file's State; the hasher re-checks it via fstat before and after reading and skips files that changed (ADR 0005) |
 | 2 | Hashing runs on a worker pool (fan-out/fan-in) with one reusable buffer per worker; Ctrl-C cancels via `context` |
 | 2 | Walk skips extra paths to the same (device, inode): hardlinks excluded before hashing |
 | 1 | `dupfind`: single-threaded walk → size filter → SHA-256 → group |
@@ -71,7 +72,7 @@ expensive step (reading file contents).
 flowchart TD
     root["Root folder (string)"]
     walk["scan.Walk<br/>WalkDir, regular files only, size >= min<br/>skip extra hardlinks (week 2)"]
-    files["[]scan.File<br/>Path + Size"]
+    files["[]scan.File<br/>Path + Size + State<br/>(size, mtime, ctime, inode)"]
     bysize["dupes.BySize<br/>drop sizes held by one file"]
     cands["map[int64][]scan.File<br/>flattened to chan scan.File (jobs)"]
     hash["N workers, each with its own Hasher<br/>SHA-256, 1 MiB buffer reused (week 2)"]
@@ -131,10 +132,12 @@ sequenceDiagram
     F->>W: start N workers (each calls NewHash once)
     par for every candidate
         P->>W: jobs <- file
-        W->>H: File(ctx, path)
+        W->>H: File(ctx, file)
+        H->>H: fstat at open == walk State? else ErrChanged
         loop every 1 MiB read
             H->>H: check ctx.Err(), then read and hash
         end
+        H->>H: fstat again, bytes == size? else ErrChanged
         H-->>W: sum, bytes, err
         W-->>F: results <- hashResult
     end
@@ -160,7 +163,9 @@ flowchart TD
     cancel["Ctrl-C: context.Canceled<br/>not recorded per file;<br/>print partial counts, exit 130"]
     where -- "root folder" --> fatal
     where -- "any other file or folder" --> record --> report
+    changed["File changed during scan<br/>(scan.ErrChanged)<br/>left out of groups, listed separately"]
     where -- "cancellation" --> cancel
+    where -- "state mismatch" --> changed
 ```
 
 ---
@@ -198,4 +203,4 @@ pending to locate the SSD ceiling.
 ## Open questions (shown nowhere above yet)
 
 - **APFS clones and reflinks** appear as duplicates but share blocks, so deleting one may free little. (Hardlinks: solved in week 2, [ADR 0003](decisions/0003-exclude-hardlinks.md).)
-- **Files changing mid-scan**: size at walk time can differ from size at hash time.
+- **Files changing mid-scan**: solved in week 2 by detection and skip ([ADR 0005](decisions/0005-skip-files-changed-during-scan.md)). A delete feature must re-verify right before deleting.

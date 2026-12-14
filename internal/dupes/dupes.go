@@ -19,8 +19,9 @@ import (
 )
 
 // HashFunc returns a content fingerprint and the bytes read. It must stop
-// promptly when ctx is cancelled.
-type HashFunc func(ctx context.Context, path string) (string, int64, error)
+// promptly when ctx is cancelled, and return an error wrapping
+// scan.ErrChanged if the file changed since f.State was recorded.
+type HashFunc func(ctx context.Context, f scan.File) (string, int64, error)
 
 // Options controls how Find runs.
 type Options struct {
@@ -43,13 +44,14 @@ func (g Group) Wasted() int64 { return g.Size * int64(len(g.Paths)-1) }
 
 // Stats records what the run did; these numbers feed benchmarks and interview stories.
 type Stats struct {
-	FilesScanned int   `json:"files_scanned"` // files considered
-	Candidates   int   `json:"candidates"`    // files that shared a size with another file
-	Hashed       int   `json:"hashed"`        // files successfully hashed
-	BytesHashed  int64 `json:"bytes_hashed"`  // bytes read while hashing
-	Groups       int   `json:"groups"`        // duplicate sets found
-	WastedBytes  int64 `json:"wasted_bytes"`  // bytes recoverable by deleting extra copies
-	Workers      int   `json:"workers"`       // hashing goroutines used
+	FilesScanned int   `json:"files_scanned"`       // files considered
+	Candidates   int   `json:"candidates"`          // files that shared a size with another file
+	Hashed       int   `json:"hashed"`              // files successfully hashed
+	BytesHashed  int64 `json:"bytes_hashed"`        // bytes read while hashing
+	Groups       int   `json:"groups"`              // duplicate sets found
+	WastedBytes  int64 `json:"wasted_bytes"`        // bytes recoverable by deleting extra copies
+	Workers      int   `json:"workers"`             // hashing goroutines used
+	Changed      int   `json:"changed_during_scan"` // modified mid-scan, skipped
 }
 
 // Result is the outcome of Find.
@@ -57,6 +59,9 @@ type Result struct {
 	Groups []Group
 	Stats  Stats
 	Errors []error // per-file hash errors; never fatal
+	// Changed lists files modified while the scan ran. Their hashes can't be
+	// trusted, so they are left out of every group rather than reported.
+	Changed []string
 }
 
 // BySize groups files by size and drops sizes held by only one file.
@@ -136,7 +141,7 @@ func Find(ctx context.Context, files []scan.File, opts Options) (Result, error) 
 			defer wg.Done()
 			hash := opts.NewHash()
 			for f := range jobs {
-				sum, n, err := hash(ctx, f.Path)
+				sum, n, err := hash(ctx, f)
 				results <- hashResult{file: f, sum: sum, n: n, err: err}
 			}
 		}()
@@ -154,6 +159,11 @@ func Find(ctx context.Context, files []scan.File, opts Options) (Result, error) 
 	byKey := make(map[groupKey][]string)
 	for r := range results {
 		res.Stats.BytesHashed += r.n
+		if errors.Is(r.err, scan.ErrChanged) {
+			res.Stats.Changed++
+			res.Changed = append(res.Changed, r.file.Path)
+			continue
+		}
 		if r.err != nil {
 			if !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, context.DeadlineExceeded) {
 				res.Errors = append(res.Errors, fmt.Errorf("%s: %w", r.file.Path, r.err))
@@ -183,5 +193,6 @@ func Find(ctx context.Context, files []scan.File, opts Options) (Result, error) 
 		}
 		return res.Groups[i].Paths[0] < res.Groups[j].Paths[0]
 	})
+	sort.Strings(res.Changed)
 	return res, ctx.Err()
 }

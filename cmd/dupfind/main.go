@@ -74,6 +74,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		for _, h := range sc.Hardlinks {
 			fmt.Fprintf(stderr, "hardlink ignored: %s\n", h)
 		}
+		for _, c := range res.Changed {
+			fmt.Fprintf(stderr, "changed during scan, skipped: %s\n", c)
+		}
 	}
 
 	if *asJSON {
@@ -100,8 +103,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "\n%d files scanned, %d size-matched candidates, %d hashed (%s read)\n",
 		s.FilesScanned, s.Candidates, s.Hashed, human(s.BytesHashed))
 	fmt.Fprintf(stdout, "%d duplicate groups, %s recoverable\n", s.Groups, human(s.WastedBytes))
-	fmt.Fprintf(stdout, "walk %v, total %v, %d workers, %d skipped, %d hardlinks ignored\n",
-		scanDur.Round(time.Millisecond), total.Round(time.Millisecond), s.Workers, len(errs), len(sc.Hardlinks))
+	fmt.Fprintf(stdout, "walk %v, total %v, %d workers, %d skipped, %d hardlinks ignored, %d changed during scan\n",
+		scanDur.Round(time.Millisecond), total.Round(time.Millisecond), s.Workers, len(errs), len(sc.Hardlinks), s.Changed)
 	return 0
 }
 

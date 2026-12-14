@@ -8,8 +8,9 @@ import (
 
 // File is a regular file found during a walk.
 type File struct {
-	Path string
-	Size int64
+	Path  string
+	Size  int64
+	State State // metadata at walk time; re-checked after hashing
 }
 
 // Options controls what Walk collects.
@@ -66,7 +67,7 @@ func Walk(root string, opts Options) (Result, error) {
 			}
 			seen[id] = true
 		}
-		res.Files = append(res.Files, File{Path: path, Size: info.Size()})
+		res.Files = append(res.Files, File{Path: path, Size: info.Size(), State: StateOf(info)})
 		return nil
 	})
 	return res, err

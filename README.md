@@ -33,12 +33,14 @@ go test -run x -bench . -benchmem ./internal/dupes ./internal/hashing
 ## How it works
 
 1. **Walk** (`internal/scan`): collect regular files; skip symlinks, devices,
-   empty files and extra paths to a hardlinked file. A permission error on one
-   folder is recorded, not fatal.
+   empty files and extra paths to a hardlinked file. Each file's state (size,
+   mtime, ctime, inode) is recorded. A permission error on one folder is
+   recorded, not fatal.
 2. **Group by size** (`internal/dupes.BySize`): files of different sizes can't be
    identical, so sizes held by one file are dropped without being read.
 3. **Hash candidates** (`internal/hashing`): SHA-256 of the full contents, on N
-   workers, each reusing one 1 MiB buffer.
+   workers, each reusing one 1 MiB buffer. Files whose state changed before or
+   during reading are skipped and listed as "changed during scan".
 4. **Group by hash**: any hash with 2+ paths is a duplicate set, sorted by bytes wasted.
 
 ## Week 1 baseline (dev container, 2 vCPU Xeon)
@@ -90,13 +92,14 @@ Near-linear to 4 workers, flat from 8: the CPU stops being the limit at ~13 GB/s
 - [x] `context` cancellation on Ctrl-C, goroutine-leak test
 - [x] Rerun Downloads at 1 / 2 / 4 / 8 / 18 workers: knee at 8 (~13 GB/s, warm cache)
 - [ ] Same sweep with a cold cache (`sudo purge` before each run) to find the SSD limit
+- [x] Skip files that change during the scan ([ADR 0005](docs/decisions/0005-skip-files-changed-during-scan.md))
+- [ ] BLAKE3 behind `-hash blake3`, benchmarked against SHA-256 ([ADR 0006](docs/decisions/0006-hash-algorithm-fixed-not-auto.md))
 - [ ] Partial hash (first 4 KiB): only if the jq count shows many non-duplicate candidates
 - [ ] Profile with `go test -cpuprofile` and `pprof`
 - [ ] FastCDC chunking and dedupe ratio: whole-file vs fixed vs content-defined
 
 ## Open questions
 
-- **Files changing mid-scan:** size at walk time may differ from size at hash time.
-  Compare bytes read against the walked size and drop mismatches?
-- **Hash choice:** SHA-256 is stdlib and hardware-accelerated on most CPUs; BLAKE3 is
-  faster but an external dependency. Benchmark both in Week 2.
+- **Hash choice:** SHA-256 is hardware-accelerated on most CPUs; BLAKE3 may only
+  be faster on x86. Fixed by configuration, never auto-detected ([ADR 0006](docs/decisions/0006-hash-algorithm-fixed-not-auto.md)).
+- **APFS clones and reflinks** share blocks, so deleting one may free little.

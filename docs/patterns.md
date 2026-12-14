@@ -7,7 +7,7 @@ changes a pattern.
 | Week | Patterns added |
 | --- | --- |
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
-| 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test |
+| 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam |
 
 ---
 
@@ -127,6 +127,25 @@ changes a pattern.
 
 ## Reliability patterns
 
+### Optimistic concurrency (record a version, validate after use)
+- **Where:** `scan.State` recorded in `scan.Walk`; `hashing.Hasher.File`
+  re-checks it via `fstat` on the open handle before and after reading
+  ([ADR 0005](decisions/0005-skip-files-changed-during-scan.md)).
+- **Why:** files can change between the walk and the hash, or mid-read. Locking
+  isn't enforceable on Unix and snapshots need privileges, so: assume no
+  change, verify, and discard the result on conflict. Same idea as an ETag
+  with `If-Match`, which the S3 API will use in weeks 5-6.
+- **Detail:** ctime is compared because mtime can be restored by tools; inode
+  catches replace-by-rename; checks go through the file descriptor so a path
+  swapped mid-read can't fool them.
+- **Rejected:** filesystem snapshots (per-OS, privileged), file locks (advisory).
+
+### Sentinel error
+- **Where:** `scan.ErrChanged`, checked with `errors.Is` in the collector.
+- **Why:** "changed during scan" isn't a failure; it needs different handling
+  (skip and list) from a read error (record as error). A sentinel lets callers
+  branch on meaning while `fmt.Errorf("...: %w", ...)` still adds context.
+
 ### Partial-failure tolerance (collect errors, don't abort)
 - **Where:** `scan.Result.Errors`, `dupes.Result.Errors`; only a bad root is fatal.
 - **Why:** one unreadable file shouldn't kill a scan of 100 GB. Errors are kept
@@ -154,6 +173,12 @@ changes a pattern.
 ### Table-driven tests
 - **Where:** `TestFind`, `TestWalk`.
 - **Why:** adding a case is one line; each case runs as a named subtest.
+
+### Test seam (unexported hook)
+- **Where:** `Hasher.afterRead`, set only by tests in package `hashing`.
+- **Why:** "file modified while being read" is a race in real life. The hook
+  runs between the last read and the final check, so the test reproduces it
+  deterministically. Unexported, so production callers can't touch it.
 
 ### Goroutine leak test
 - **Where:** `TestFindCancelStopsAndLeaksNothing`.
