@@ -4,6 +4,8 @@ A deduplicating storage platform built in Go, one layer at a time: a duplicate
 finder, a content-defined chunking engine, an S3-compatible API, a Kubernetes
 operator, and a RAG layer on top.
 
+Architecture diagrams, updated every week: [docs/architecture.md](docs/architecture.md)
+
 ## dupfind (Week 1)
 
 `cmd/dupfind` finds files with identical content under a directory. It is a
