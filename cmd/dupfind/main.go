@@ -1,14 +1,19 @@
 // Command dupfind reports files with identical content under a directory.
 //
-//	dupfind [-min-size N] [-json] <dir>
+//	dupfind [-min-size N] [-workers N] [-json] [-v] <dir>
+//
+// Ctrl-C stops hashing promptly and exits with status 130.
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/dupes"
@@ -17,21 +22,27 @@ import (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	// Ctrl-C cancels ctx instead of killing the process, so workers stop
+	// cleanly between reads and open files are closed.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop() // os.Exit skips deferred calls, so release the signal handler first
+	os.Exit(code)
 }
 
 // run is separated from main so it can be tested without exiting the process.
-func run(args []string, stdout, stderr io.Writer) int {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fl := flag.NewFlagSet("dupfind", flag.ContinueOnError)
 	fl.SetOutput(stderr)
 	minSize := fl.Int64("min-size", 1, "skip files smaller than this many bytes")
 	asJSON := fl.Bool("json", false, "print results as JSON")
-	verbose := fl.Bool("v", false, "print per-file errors")
+	verbose := fl.Bool("v", false, "print per-file errors and ignored hardlinks")
+	workers := fl.Int("workers", 0, "files hashed in parallel (0 = one per CPU)")
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
 	if fl.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: dupfind [-min-size N] [-json] [-v] <dir>")
+		fmt.Fprintln(stderr, "usage: dupfind [-min-size N] [-workers N] [-json] [-v] <dir>")
 		return 2
 	}
 	root := fl.Arg(0)
@@ -44,8 +55,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	scanDur := time.Since(start)
 
-	res := dupes.Find(sc.Files, hashing.File)
+	res, err := dupes.Find(ctx, sc.Files, dupes.Options{
+		Workers: *workers,
+		NewHash: func() dupes.HashFunc { return hashing.NewHasher().File },
+	})
 	total := time.Since(start)
+	if errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "dupfind: interrupted after hashing %d of %d candidates (%s)\n",
+			res.Stats.Hashed, res.Stats.Candidates, human(res.Stats.BytesHashed))
+		return 130
+	}
 
 	errs := append(sc.Errors, res.Errors...)
 	if *verbose {
@@ -81,8 +100,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "\n%d files scanned, %d size-matched candidates, %d hashed (%s read)\n",
 		s.FilesScanned, s.Candidates, s.Hashed, human(s.BytesHashed))
 	fmt.Fprintf(stdout, "%d duplicate groups, %s recoverable\n", s.Groups, human(s.WastedBytes))
-	fmt.Fprintf(stdout, "walk %v, total %v, %d skipped, %d hardlinks ignored\n",
-		scanDur.Round(time.Millisecond), total.Round(time.Millisecond), len(errs), len(sc.Hardlinks))
+	fmt.Fprintf(stdout, "walk %v, total %v, %d workers, %d skipped, %d hardlinks ignored\n",
+		scanDur.Round(time.Millisecond), total.Round(time.Millisecond), s.Workers, len(errs), len(sc.Hardlinks))
 	return 0
 }
 

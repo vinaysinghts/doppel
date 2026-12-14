@@ -5,6 +5,7 @@ Updated every week with the code. Each section says what is **built** and what i
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 2 | Hashing runs on a worker pool (fan-out/fan-in) with one reusable buffer per worker; Ctrl-C cancels via `context` |
 | 2 | Walk skips extra paths to the same (device, inode): hardlinks excluded before hashing |
 | 1 | `dupfind`: single-threaded walk → size filter → SHA-256 → group |
 
@@ -16,7 +17,7 @@ Built parts are solid; planned parts are dashed and grey.
 
 ```mermaid
 flowchart LR
-    cli["dupfind CLI<br/>(week 1)"]
+    cli["dupfind CLI<br/>parallel hashing (weeks 1-2)"]
     chunk["Chunking engine<br/>FastCDC (week 2)"]
     store["Storage engine<br/>log-structured chunks + B+tree index<br/>(weeks 3-4)"]
     api["S3-style REST API<br/>(weeks 5-6)"]
@@ -40,7 +41,7 @@ flowchart LR
 
 ---
 
-## 2. Week 1: packages and who imports whom
+## 2. Packages and who imports whom
 
 Imports point one way only. `dupes` never imports `hashing`: `main` passes the
 hash function in, so tests can swap it for a fake.
@@ -56,12 +57,12 @@ flowchart TD
     main --> dupes
     main --> hashing
     dupes --> scan
-    hashing -. "passed in as HashFunc<br/>(not imported)" .-> dupes
+    hashing -. "NewHash factory: one Hasher per worker<br/>(not imported)" .-> dupes
 ```
 
 ---
 
-## 3. Week 1: data flow and the type at each stage
+## 3. Data flow and the type at each stage
 
 The types are the contract between stages. Each stage shrinks the data before the
 expensive step (reading file contents).
@@ -72,9 +73,9 @@ flowchart TD
     walk["scan.Walk<br/>WalkDir, regular files only, size >= min<br/>skip extra hardlinks (week 2)"]
     files["[]scan.File<br/>Path + Size"]
     bysize["dupes.BySize<br/>drop sizes held by one file"]
-    cands["map[int64][]scan.File<br/>size → candidates"]
-    hash["HashFunc = hashing.File<br/>SHA-256, 1 MiB buffer per file"]
-    byhash["map[string][]string<br/>hash → paths, per size"]
+    cands["map[int64][]scan.File<br/>flattened to chan scan.File (jobs)"]
+    hash["N workers, each with its own Hasher<br/>SHA-256, 1 MiB buffer reused (week 2)"]
+    byhash["chan hashResult → map[groupKey][]string<br/>(size, hash) → paths, one writer"]
     groups["[]dupes.Group<br/>sorted by wasted bytes"]
     out["Text or JSON + Stats"]
 
@@ -87,38 +88,65 @@ groups. The walk took 0.24 s; hashing is the whole cost.
 
 ---
 
-## 4. Week 1: one run, call by call
+## 4. Concurrency: fan-out / fan-in (week 2)
+
+Four kinds of goroutine. Only the collector writes shared state, so there is
+no mutex anywhere. See [ADR 0004](decisions/0004-worker-pool-and-buffer-reuse.md).
+
+```mermaid
+flowchart LR
+    prod["Producer<br/>sends candidates<br/>closes jobs when done<br/>or on ctx.Done()"]
+    jobs[("jobs<br/>chan scan.File<br/>unbuffered")]
+    w1["Worker 1<br/>own Hasher + 1 MiB buffer"]
+    w2["Worker 2<br/>own Hasher + 1 MiB buffer"]
+    wn["Worker N<br/>own Hasher + 1 MiB buffer"]
+    res[("results<br/>chan hashResult<br/>buffer N")]
+    closer["Closer<br/>wg.Wait() then close(results)"]
+    coll["Collector (Find itself)<br/>single writer:<br/>byKey map + Stats"]
+
+    prod --> jobs
+    jobs --> w1 & w2 & wn
+    w1 & w2 & wn --> res
+    res --> coll
+    closer -. "close after all<br/>workers exit" .-> res
+```
+
+## 5. One run, call by call (week 2)
 
 ```mermaid
 sequenceDiagram
     participant M as main / run()
     participant S as scan.Walk
-    participant FS as filesystem
-    participant D as dupes.Find
-    participant H as hashing.File
+    participant F as dupes.Find (collector)
+    participant P as producer
+    participant W as workers x N
+    participant H as Hasher.File
 
+    M->>M: ctx = signal.NotifyContext(Ctrl-C)
     M->>S: Walk(root, MinSize)
-    loop every directory entry
-        S->>FS: WalkDir callback
-        FS-->>S: DirEntry (or error)
-        Note over S: error on root: return it<br/>error elsewhere: record, continue
+    S-->>M: Files, Errors, Hardlinks ignored
+    M->>F: Find(ctx, files, Workers, NewHash)
+    F->>F: BySize, flatten candidates
+    F->>P: start producer
+    F->>W: start N workers (each calls NewHash once)
+    par for every candidate
+        P->>W: jobs <- file
+        W->>H: File(ctx, path)
+        loop every 1 MiB read
+            H->>H: check ctx.Err(), then read and hash
+        end
+        H-->>W: sum, bytes, err
+        W-->>F: results <- hashResult
     end
-    S-->>M: Result{Files, Errors}
-    M->>D: Find(files, hashing.File)
-    D->>D: BySize: drop unique sizes
-    loop every candidate, one at a time
-        D->>H: hash(path)
-        H->>FS: open + read in 1 MiB chunks
-        H-->>D: sha256, bytes read, error?
-    end
-    D->>D: group by hash, sort groups and paths
-    D-->>M: Result{Groups, Stats, Errors}
-    M->>M: print text or JSON
+    Note over W,F: all workers exit, closer closes results
+    F->>F: group by (size, hash), sort paths and groups
+    F-->>M: Result, ctx.Err()
+    M->>M: print, or exit 130 if interrupted
 ```
 
 ---
 
-## 5. Week 1: which errors stop the run
+## 6. Which errors stop the run
 
 ```mermaid
 flowchart TD
@@ -129,36 +157,39 @@ flowchart TD
     report["Shown as 'N skipped'<br/>listed with -v"]
 
     e --> where
+    cancel["Ctrl-C: context.Canceled<br/>not recorded per file;<br/>print partial counts, exit 130"]
     where -- "root folder" --> fatal
     where -- "any other file or folder" --> record --> report
+    where -- "cancellation" --> cancel
 ```
 
 ---
 
-## 6. Week 1: memory and I/O (the known problem)
+## 7. Memory and I/O
 
-Only one 1 MiB buffer is in use at any moment, so peak memory stays small. But a
-**new** buffer is allocated for every file, so total allocation grows with file
-count: the benchmark allocated 1.08 GB to hash 64 MB. That is garbage-collector
-work, not memory held.
+Week 1 allocated a new 1 MiB buffer per file: 1.08 GB allocated to hash 64 MB.
+Week 2 gives each worker one buffer for its lifetime. Same machine, same data:
+**627 ms → 68 ms with one worker (reuse alone), 33 ms with 4 workers;
+allocation 1.08 GB → 1.7 MB.**
 
 ```mermaid
 flowchart LR
-    subgraph now["Week 1 (built)"]
+    subgraph before["Week 1"]
         f1["file 1"] --> b1["new 1 MiB buffer"] --> g1["garbage"]
         f2["file 2"] --> b2["new 1 MiB buffer"] --> g2["garbage"]
         f3["file N"] --> b3["new 1 MiB buffer"] --> g3["garbage"]
     end
-    subgraph next["Week 2 (planned)"]
-        p["sync.Pool or one buffer per worker"]
-        w1["file 1"] --> p
-        w2["file 2"] --> p
-        w3["file N"] --> p
+    subgraph after["Week 2 (built)"]
+        a1["file 1"] --> wk1["worker 1 buffer"]
+        a3["file 3"] --> wk1
+        a2["file 2"] --> wk2["worker 2 buffer"]
+        a4["file N"] --> wk2
     end
 ```
 
-Single core hashing at ~1.6 GB/s is below what an NVMe SSD can read (3-7 GB/s),
-so Week 2 adds a worker pool and measures where the disk becomes the limit.
+Peak buffer memory is now workers × 1 MiB, independent of file count.
+Next measurement: the real Downloads folder at 1/2/4/8 workers, to find where
+the SSD (not the CPU) becomes the limit.
 
 ---
 

@@ -7,7 +7,7 @@ changes a pattern.
 | Week | Patterns added |
 | --- | --- |
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
-| 2 | Identity-before-content dedupe, platform implementation via build tags |
+| 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test |
 
 ---
 
@@ -38,7 +38,7 @@ changes a pattern.
 ## Design patterns
 
 ### Strategy, as a function value
-- **Where:** `dupes.HashFunc`, passed into `dupes.Find`.
+- **Where:** `dupes.HashFunc`, created per worker via `dupes.Options.NewHash`.
 - **Why:** the grouping algorithm doesn't care how a file is fingerprinted.
   Tests pass a fake; Week 2 passes a per-worker hasher; later weeks can pass
   BLAKE3 or a chunk-level hasher.
@@ -46,9 +46,65 @@ changes a pattern.
   interface. Use an interface once the strategy needs several methods.
 - **Rejected:** `dupes` importing `hashing` directly (couples them, blocks fakes).
 
+### Factory function
+- **Where:** `Options.NewHash func() HashFunc`, called once per worker.
+- **Why:** a `Hasher` owns a buffer and is not safe to share. Passing a factory
+  instead of a single hasher lets `Find` decide how many to make, and lets the
+  caller decide what kind. `TestFindOneHasherPerWorker` proves it's one per
+  worker, not one per file.
+
+---
+
+## Concurrency patterns
+
+### Worker pool (fan-out / fan-in)
+- **Where:** `dupes.Find`: a producer sends candidates on `jobs`, N workers
+  hash, results come back on `results` ([architecture §4](architecture.md)).
+- **Why:** bounded parallelism. N workers means at most N open files and N
+  buffers, whatever the file count. Measured: 2x on 2 cores, flat past 4
+  ([ADR 0004](decisions/0004-worker-pool-and-buffer-reuse.md)).
+- **Rejected:** a goroutine per file (unbounded open files and memory).
+
+### Single writer (share memory by communicating)
+- **Where:** the collector loop in `dupes.Find` is the only code that touches
+  `byKey` and `Stats`.
+- **Why:** no mutex, no lock contention, no data race by construction. Workers
+  send values over a channel instead of writing shared state. This is Go's
+  "don't communicate by sharing memory; share memory by communicating".
+- **Rejected:** workers writing a shared map under a `sync.Mutex` (works, but
+  every write contends and every reader must remember the lock).
+
+### Close by the sender, close once
+- **Where:** the producer closes `jobs`; a separate goroutine closes `results`
+  after `wg.Wait()`.
+- **Why:** closing tells receivers "no more values", so only the side that
+  sends may close, and only when no one else can still send. `results` has N
+  senders, so it can only be closed after all N have exited, which is exactly
+  what `wg.Wait()` guarantees. Closing too early panics; never closing deadlocks.
+
+### Cooperative cancellation
+- **Where:** `context.Context` through `Find` into `Hasher.File`, checked
+  between 1 MiB reads; the producer selects on `ctx.Done()`.
+- **Why:** goroutines can't be killed from outside in Go; they must notice and
+  return. Checking per buffer bounds the delay to one read, even on a 50 GB file.
+
+### Graceful shutdown on signal
+- **Where:** `signal.NotifyContext(ctx, os.Interrupt)` in `main`.
+- **Why:** Ctrl-C cancels the context instead of killing the process, so files
+  close and a partial summary prints. Exit status 130 is the Unix convention
+  for "stopped by SIGINT".
+
 ---
 
 ## Performance patterns
+
+### Per-worker resource reuse
+- **Where:** `hashing.Hasher` keeps one buffer and one hash state; each worker
+  keeps one `Hasher` for its lifetime.
+- **Why:** allocating a 1 MiB buffer per file cost more than the hashing.
+  Reuse alone was 9.2x faster with 635x less allocation.
+- **Rejected:** `sync.Pool`. Workers live for the whole run, so a buffer per
+  worker gives the same reuse with less code.
 
 ### Cheapest filter first
 - **Where:** min-size check, symlink skip, hardlink skip, size grouping, then hashing.
@@ -95,6 +151,17 @@ changes a pattern.
 ### Table-driven tests
 - **Where:** `TestFind`, `TestWalk`.
 - **Why:** adding a case is one line; each case runs as a named subtest.
+
+### Goroutine leak test
+- **Where:** `TestFindCancelStopsAndLeaksNothing`.
+- **Why:** blocks every worker inside a fake hash, cancels, then checks that
+  `Find` returns within 2 s and `runtime.NumGoroutine()` drops back to where it
+  started. A leaked goroutine is a memory leak that no profiler points at.
+
+### Same test, several worker counts
+- **Where:** `TestFind` runs every case with 1 and 4 workers.
+- **Why:** output must not depend on scheduling. Plus `go test -race -count=3`
+  in development to shake out timing-dependent bugs.
 
 ### Test double (stub)
 - **Where:** `TestFindHashErrorIsNotFatal` passes a fake `HashFunc` that fails

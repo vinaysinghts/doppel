@@ -7,33 +7,38 @@ operator, and a RAG layer on top.
 Architecture diagrams, updated every week: [docs/architecture.md](docs/architecture.md)
 Patterns in use and why: [docs/patterns.md](docs/patterns.md)
 
-## dupfind (Week 1)
+## dupfind
 
-`cmd/dupfind` finds files with identical content under a directory. It is a
-deliberately **single-threaded** baseline that Week 2's concurrent version has to beat.
+`cmd/dupfind` finds files with identical content under a directory. Week 1 was
+a single-threaded baseline; Week 2 hashes on a worker pool.
 
 ## Run
 
 ```bash
 go run ./cmd/dupfind ~/Pictures
 go run ./cmd/dupfind -json -min-size 1024 ~/Downloads
-go run ./cmd/dupfind -v ~/   # also print files skipped due to errors
+go run ./cmd/dupfind -v ~/   # also print skipped files and ignored hardlinks
+go run ./cmd/dupfind -workers 4 ~/Downloads   # default: one worker per CPU
 ```
+
+Ctrl-C stops promptly, prints how far it got, and exits with status 130.
 
 ## Test and benchmark
 
 ```bash
 go test -race ./...
-go test -run x -bench . -benchmem ./internal/dupes
+go test -run x -bench . -benchmem ./internal/dupes ./internal/hashing
 ```
 
 ## How it works
 
-1. **Walk** (`internal/scan`): collect regular files; skip symlinks, devices and
-   empty files. A permission error on one folder is recorded, not fatal.
+1. **Walk** (`internal/scan`): collect regular files; skip symlinks, devices,
+   empty files and extra paths to a hardlinked file. A permission error on one
+   folder is recorded, not fatal.
 2. **Group by size** (`internal/dupes.BySize`): files of different sizes can't be
    identical, so sizes held by one file are dropped without being read.
-3. **Hash candidates** (`internal/hashing`): SHA-256 of the full contents.
+3. **Hash candidates** (`internal/hashing`): SHA-256 of the full contents, on N
+   workers, each reusing one 1 MiB buffer.
 4. **Group by hash**: any hash with 2+ paths is a duplicate set, sorted by bytes wasted.
 
 ## Week 1 baseline (dev container, 2 vCPU Xeon)
@@ -53,16 +58,31 @@ first Week 2 task. Re-run on your own laptop and record your numbers here.
 - [x] Full-content SHA-256, grouped results sorted by waste
 - [x] Table-driven tests, race detector, baseline benchmark
 - [x] Decision records in `docs/decisions/`
-- [ ] Run on a real photo folder; record file count, time, duplicates found
+- [x] Run on a real folder: Downloads, 10,575 files, 122.4 GiB hashed in ~78 s
+  (~1.6 GB/s, one core saturated), 1,943 duplicate groups
 - [x] Decide on hardlinks: excluded during the walk ([ADR 0003](docs/decisions/0003-exclude-hardlinks.md))
 
-## Week 2 (next)
+## Week 2 results (same 2-core machine, page cache warm)
 
-- Reuse read buffers; re-measure allocations
-- Worker pool for hashing; benchmark 1 / 4 / 16 / 64 workers and find where disk I/O caps throughput
-- Partial hash (first 4 KiB) before full hash; measure bytes read saved
-- `context` cancellation on Ctrl-C
-- Profile with `go test -cpuprofile` and `pprof`
+| Version | Time/op | Throughput | Allocated/op |
+| --- | --- | --- | --- |
+| Week 1 sequential | 627 ms | 105 MB/s | 1.08 GB |
+| Week 2, 1 worker (buffer reuse only) | 68 ms | 962 MB/s | 1.7 MB |
+| Week 2, 2 workers | 40 ms | 1,647 MB/s | 2.8 MB |
+| Week 2, 4 workers | 33 ms | 1,991 MB/s | 4.9 MB |
+
+Buffer reuse alone was 9x; workers added 2x on 2 cores. Details: [ADR 0004](docs/decisions/0004-worker-pool-and-buffer-reuse.md).
+
+## Week 2 checklist
+
+- [x] Exclude hardlinks ([ADR 0003](docs/decisions/0003-exclude-hardlinks.md))
+- [x] Reuse read buffers; re-measure allocations
+- [x] Worker pool for hashing; benchmark 1 / 2 / 4 / 8 workers
+- [x] `context` cancellation on Ctrl-C, goroutine-leak test
+- [ ] Rerun Downloads at 1 / 2 / 4 / 8 workers to find where the SSD becomes the limit
+- [ ] Partial hash (first 4 KiB): only if the jq count shows many non-duplicate candidates
+- [ ] Profile with `go test -cpuprofile` and `pprof`
+- [ ] FastCDC chunking and dedupe ratio: whole-file vs fixed vs content-defined
 
 ## Open questions
 
