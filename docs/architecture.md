@@ -2,6 +2,8 @@
 
 Updated every week with the code. Each section says what is **built** and what is
 **planned**, so the diagrams never describe code that doesn't exist.
+For function-level detail (every file, every function, line links), see
+[code-map.md](code-map.md).
 
 | Week | What changed in the architecture |
 | --- | --- |

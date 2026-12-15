@@ -6,6 +6,7 @@ operator, and a RAG layer on top.
 
 Architecture diagrams, updated every week: [docs/architecture.md](docs/architecture.md)
 Patterns in use and why: [docs/patterns.md](docs/patterns.md)
+Every file and function, one run step by step: [docs/code-map.md](docs/code-map.md)
 
 ## dupfind
 
