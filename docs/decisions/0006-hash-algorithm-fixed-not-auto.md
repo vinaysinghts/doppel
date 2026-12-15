@@ -35,12 +35,40 @@ guess from CPU flags (option 1), and must print which algorithm it chose.
 - Tests: official BLAKE3 vectors, unknown-name error, and a guard that the two
   algorithms really produce different digests.
 
-## Results
-Pending: `go test -run x -bench Algorithms ./internal/hashing`, then the real
-Downloads folder at 1 and 8 workers for each algorithm (second of two runs,
-warm cache). Prediction: on Apple Silicon, BLAKE3 at or below SHA-256.
+## Results (16 Dec 2026)
 
-| Algorithm | 1 worker | 8 workers | Benchmark (8 MiB) |
+Downloads folder, 10,630 files, 122.4 GiB (131.4 GB) hashed, 18-CPU Apple
+Silicon Mac, warm page cache, same session for both algorithms.
+
+| Workers | SHA-256 | BLAKE3 | BLAKE3 vs SHA-256 |
 | --- | --- | --- | --- |
-| sha256 | | | |
-| blake3 | | | |
+| 1 | 51.5 s (2.56 GB/s) | 24.0 s (5.48 GB/s) | 2.14x faster |
+| 2 | 27.0 s (4.89 GB/s) | 13.7 s (9.59 GB/s) | 1.96x faster |
+| 8 | 9.95 s (13.26 GB/s) | 9.63 s (13.72 GB/s) | 1.03x (same ceiling) |
+
+**The prediction was wrong.** We expected BLAKE3 to tie or lose on Apple
+Silicon, because Go's SHA-256 uses the ARMv8 SHA instructions and we believed
+the Go BLAKE3 packages had SIMD code only for x86. With one worker BLAKE3 was
+2.1x faster.
+
+**What it confirms:** both algorithms flatten at ~13-14 GB/s from 8 workers.
+The ceiling is the data path (copying from the page cache), not hashing,
+which supports the explanation in ADR 0004.
+
+**Open: why is one BLAKE3 worker 5.5 GB/s?** Two hypotheses:
+1. The package has fast arm64 (NEON) code in the version we pulled.
+2. The package hashes large inputs on several goroutines internally (BLAKE3's
+   tree structure allows it), so "1 worker" uses more than one core.
+
+Checks: `go list -m lukechampine.com/blake3` (version); look for `*arm64*.s`
+files in the module cache; and `/usr/bin/time -l` on a 1-worker run
+(user CPU time well above wall time means hidden parallelism).
+
+## Decision so far
+- **CLI default stays SHA-256** until the open question is answered. If (2) is
+  true, the per-core advantage is smaller than 2x, and a 1-worker run isn't
+  using 1 core.
+- **For the Release 2 chunk store, BLAKE3 is the leading candidate.** The
+  algorithm is fixed per store (above), and the target servers are small (the
+  Oracle free tier has 2 Arm cores), exactly where the hash is the bottleneck
+  and BLAKE3's 2x matters. Decide in the weeks 3-4 storage-engine ADR.

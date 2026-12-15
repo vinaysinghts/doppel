@@ -96,7 +96,8 @@ Near-linear to 4 workers, flat from 8: the CPU stops being the limit at ~13 GB/s
 - [ ] Same sweep with a cold cache (`sudo purge` before each run) to find the SSD limit
 - [x] Skip files that change during the scan ([ADR 0005](docs/decisions/0005-skip-files-changed-during-scan.md))
 - [x] BLAKE3 behind `-hash blake3`
-- [ ] BLAKE3 benchmarked against SHA-256 on the real folder ([ADR 0006](docs/decisions/0006-hash-algorithm-fixed-not-auto.md))
+- [x] BLAKE3 vs SHA-256 on the real folder: 2.1x faster at 1 worker, same ~13 GB/s ceiling at 8
+- [ ] Find out why one BLAKE3 worker reaches 5.5 GB/s (arm64 SIMD or hidden goroutines?) ([ADR 0006](docs/decisions/0006-hash-algorithm-fixed-not-auto.md))
 - [ ] Partial hash (first 4 KiB): only if the jq count shows many non-duplicate candidates
 - [ ] Profile with `go test -cpuprofile` and `pprof`
 - [ ] FastCDC chunking and dedupe ratio: whole-file vs fixed vs content-defined
