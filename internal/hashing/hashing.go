@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 
+	"lukechampine.com/blake3"
+
 	"github.com/vinaysinghts/doppel/internal/scan"
 )
 
@@ -17,7 +19,16 @@ import (
 // without holding much memory per worker.
 const bufSize = 1 << 20
 
-// Hasher fingerprints files with SHA-256, reusing one read buffer and one hash
+// Algorithm names a content hash. It is part of the output format: hashes from
+// different algorithms must never be compared (ADR 0006).
+type Algorithm string
+
+const (
+	SHA256 Algorithm = "sha256" // default; hardware-accelerated on most CPUs
+	BLAKE3 Algorithm = "blake3" // fast in software, mainly on x86 in Go today
+)
+
+// Hasher fingerprints files with one Algorithm, reusing one read buffer and one hash
 // state across calls. Week 1 allocated a fresh 1 MiB buffer per file (1.08 GB
 // allocated to hash 64 MB); reuse removes that garbage.
 //
@@ -31,12 +42,31 @@ type Hasher struct {
 	afterRead func()
 }
 
-// NewHasher returns a Hasher with its own buffer.
-func NewHasher() *Hasher {
-	return &Hasher{buf: make([]byte, bufSize), h: sha256.New()}
+// New returns a Hasher for algo with its own reusable buffer.
+//
+// Every algorithm is plugged in through Go's standard hash.Hash interface, so
+// buffer reuse, change detection and cancellation in File are shared by all of
+// them; adding an algorithm is one case here.
+func New(algo Algorithm) (*Hasher, error) {
+	var h hash.Hash
+	switch algo {
+	case SHA256:
+		h = sha256.New()
+	case BLAKE3:
+		h = blake3.New(32, nil) // 32-byte digest, unkeyed: same size as SHA-256
+	default:
+		return nil, fmt.Errorf("unknown hash algorithm %q (want %s or %s)", algo, SHA256, BLAKE3)
+	}
+	return &Hasher{buf: make([]byte, bufSize), h: h}, nil
 }
 
-// File returns the hex SHA-256 of f's contents and the bytes read.
+// NewHasher returns a SHA-256 Hasher.
+func NewHasher() *Hasher {
+	h, _ := New(SHA256) // SHA256 is always valid
+	return h
+}
+
+// File returns the hex digest of f's contents and the bytes read.
 //
 // It returns an error wrapping scan.ErrChanged if the file changed:
 //   - between the walk and opening it (open-time state != f.State), or

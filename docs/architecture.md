@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 2 | Hash algorithm is pluggable via `hash.Hash`: `-hash sha256|blake3`, fixed per run and reported in output (ADR 0006) |
 | 2 | Walk records each file's State; the hasher re-checks it via fstat before and after reading and skips files that changed (ADR 0005) |
 | 2 | Hashing runs on a worker pool (fan-out/fan-in) with one reusable buffer per worker; Ctrl-C cancels via `context` |
 | 2 | Walk skips extra paths to the same (device, inode): hardlinks excluded before hashing |

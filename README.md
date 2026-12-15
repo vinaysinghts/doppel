@@ -20,6 +20,7 @@ go run ./cmd/dupfind ~/Pictures
 go run ./cmd/dupfind -json -min-size 1024 ~/Downloads
 go run ./cmd/dupfind -v ~/   # also print skipped files and ignored hardlinks
 go run ./cmd/dupfind -workers 4 ~/Downloads   # default: one worker per CPU
+go run ./cmd/dupfind -hash blake3 ~/Downloads  # default: sha256
 ```
 
 Ctrl-C stops promptly, prints how far it got, and exits with status 130.
@@ -94,7 +95,8 @@ Near-linear to 4 workers, flat from 8: the CPU stops being the limit at ~13 GB/s
 - [x] Rerun Downloads at 1 / 2 / 4 / 8 / 18 workers: knee at 8 (~13 GB/s, warm cache)
 - [ ] Same sweep with a cold cache (`sudo purge` before each run) to find the SSD limit
 - [x] Skip files that change during the scan ([ADR 0005](docs/decisions/0005-skip-files-changed-during-scan.md))
-- [ ] BLAKE3 behind `-hash blake3`, benchmarked against SHA-256 ([ADR 0006](docs/decisions/0006-hash-algorithm-fixed-not-auto.md))
+- [x] BLAKE3 behind `-hash blake3`
+- [ ] BLAKE3 benchmarked against SHA-256 on the real folder ([ADR 0006](docs/decisions/0006-hash-algorithm-fixed-not-auto.md))
 - [ ] Partial hash (first 4 KiB): only if the jq count shows many non-duplicate candidates
 - [ ] Profile with `go test -cpuprofile` and `pprof`
 - [ ] FastCDC chunking and dedupe ratio: whole-file vs fixed vs content-defined

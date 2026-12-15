@@ -53,6 +53,59 @@ func TestHasherFile(t *testing.T) {
 	}
 }
 
+// TestBlake3Vectors checks official BLAKE3 test vectors (32-byte output).
+// Expected values are independent of this code: verify with b3sum if in doubt.
+func TestBlake3Vectors(t *testing.T) {
+	dir := t.TempDir()
+	h, err := New(BLAKE3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct{ name, body, want string }{
+		{"empty", "", "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"},
+		{"abc", "abc", "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := filepath.Join(dir, tt.name)
+			write(t, p, tt.body)
+			got, _, err := h.File(context.Background(), walked(t, p))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Errorf("blake3(%q) = %s, want %s", tt.body, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewRejectsUnknownAlgorithm(t *testing.T) {
+	if _, err := New("md5"); err == nil {
+		t.Fatal("New(\"md5\") succeeded, want error")
+	}
+}
+
+// TestAlgorithmsDisagree guards against wiring both names to the same hash.
+func TestAlgorithmsDisagree(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f")
+	write(t, p, "same input")
+	f := walked(t, p)
+	sums := map[Algorithm]string{}
+	for _, a := range []Algorithm{SHA256, BLAKE3} {
+		h, err := New(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sums[a], _, err = h.File(context.Background(), f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sums[SHA256] == sums[BLAKE3] {
+		t.Fatal("sha256 and blake3 produced the same digest")
+	}
+}
+
 func TestHasherDetectsChange(t *testing.T) {
 	future := time.Now().Add(time.Hour)
 	tests := []struct {
@@ -152,5 +205,32 @@ func BenchmarkHasherReuse(b *testing.B) {
 		if _, _, err := h.File(context.Background(), f); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkAlgorithms compares SHA-256 and BLAKE3 on the same 8 MiB file with
+// the same reused-buffer Hasher, so only the hash function differs.
+//
+//	go test -run x -bench Algorithms ./internal/hashing
+func BenchmarkAlgorithms(b *testing.B) {
+	p := filepath.Join(b.TempDir(), "f")
+	if err := os.WriteFile(p, make([]byte, 8<<20), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	f := walked(b, p)
+	for _, a := range []Algorithm{SHA256, BLAKE3} {
+		b.Run(string(a), func(b *testing.B) {
+			h, err := New(a)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(f.Size)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, _, err := h.File(context.Background(), f); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

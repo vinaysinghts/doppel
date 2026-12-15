@@ -35,7 +35,7 @@ type Options struct {
 // Group is a set of files with identical content.
 type Group struct {
 	Size  int64    `json:"size"`
-	Hash  string   `json:"sha256"`
+	Hash  string   `json:"hash"` // hex digest; algorithm is reported once per run
 	Paths []string `json:"paths"`
 }
 

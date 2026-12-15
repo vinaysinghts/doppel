@@ -7,7 +7,7 @@ changes a pattern.
 | Week | Patterns added |
 | --- | --- |
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
-| 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam |
+| 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge |
 
 ---
 
@@ -45,6 +45,18 @@ changes a pattern.
 - **Go note:** a single-method strategy is idiomatic as a `func` type, not an
   interface. Use an interface once the strategy needs several methods.
 - **Rejected:** `dupes` importing `hashing` directly (couples them, blocks fakes).
+
+### Strategy, via a standard interface
+- **Where:** `hashing.New(algo)` stores any `hash.Hash` in the `Hasher`.
+- **Why:** SHA-256 and BLAKE3 both implement Go's standard `hash.Hash`, so the
+  hasher's buffer reuse, change checks and cancellation are written once and
+  shared. Adding an algorithm is one `case`, not a new hasher type.
+- **Rejected:** a separate `Blake3Hasher` type duplicating `File`.
+
+### Validate at the edge
+- **Where:** `run()` calls `hashing.New(algo)` once after parsing flags.
+- **Why:** a typo in `-hash` fails immediately with exit 2, before the walk,
+  instead of inside every worker. Inner code can then ignore that error safely.
 
 ### Factory function
 - **Where:** `Options.NewHash func() HashFunc`, called once per worker.

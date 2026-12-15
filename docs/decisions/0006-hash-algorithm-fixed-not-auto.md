@@ -1,6 +1,6 @@
 # 0006: Hash algorithm is fixed by configuration, never auto-detected
 
-**Status:** proposed (Week 2); BLAKE3 benchmark pending
+**Status:** accepted (Week 2); BLAKE3 implemented, real-folder benchmark pending
 
 ## Problem
 SHA-256 uses hardware instructions on most current CPUs (measured ~2.5 GB/s per
@@ -25,8 +25,22 @@ Option 3. Fingerprints are data, not an implementation detail:
 If a CLI-only `auto` mode is ever added, it should measure (option 2), not
 guess from CPU flags (option 1), and must print which algorithm it chose.
 
-## Next
-- Add `hashing.NewBlake3Hasher()` behind `-hash blake3` (needs `go get` on a
-  machine with network access).
-- Benchmark both on the real Downloads folder at 1 and 8 workers; record here.
-- Rename the JSON field `sha256` to `hash` and add `algorithm`.
+## Implementation
+- `hashing.New(algo)` picks the `hash.Hash` (`crypto/sha256` or
+  `lukechampine.com/blake3`, 32-byte unkeyed). Buffer reuse, change detection
+  and cancellation are shared, since both satisfy the same interface.
+- `-hash sha256|blake3`, default `sha256`, validated once before any work.
+- JSON: per-group field renamed `sha256` → `hash`; top-level `algorithm`
+  says which. Text summary prints `hash <algo>`.
+- Tests: official BLAKE3 vectors, unknown-name error, and a guard that the two
+  algorithms really produce different digests.
+
+## Results
+Pending: `go test -run x -bench Algorithms ./internal/hashing`, then the real
+Downloads folder at 1 and 8 workers for each algorithm (second of two runs,
+warm cache). Prediction: on Apple Silicon, BLAKE3 at or below SHA-256.
+
+| Algorithm | 1 worker | 8 workers | Benchmark (8 MiB) |
+| --- | --- | --- | --- |
+| sha256 | | | |
+| blake3 | | | |

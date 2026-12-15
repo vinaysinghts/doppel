@@ -1,6 +1,6 @@
 # Code map: every file, every function, one run end to end
 
-Read this beside the code. Line links point at the code as of commit `44657f8`;
+Read this beside the code. Line links point at the code as of the `blake3` branch;
 the map is updated in the same commit as any change to files or functions.
 
 **Suggested reading order:** `cmd/dupfind/main.go` → `internal/scan/scan.go` →
@@ -48,7 +48,7 @@ flowchart TD
     end
 
     subgraph HASH["internal/hashing/hashing.go"]
-        newhasher["NewHasher()"]
+        newhasher["New(algo)<br/>sha256 or blake3"]
         hfile["Hasher.File()"]
     end
 
@@ -87,24 +87,24 @@ flowchart TD
 | # | Where | What happens |
 | --- | --- | --- |
 | 1 | [`main()` main.go:27](../cmd/dupfind/main.go#L27) | `signal.NotifyContext` turns Ctrl-C into a cancelled `ctx`. Calls `run`. |
-| 2 | [`run()` main.go:34](../cmd/dupfind/main.go#L34) | Parses flags: `-min-size`, `-workers`, `-json`, `-v`. |
-| 3 | [`run()` main.go:51](../cmd/dupfind/main.go#L51) | Calls `scan.Walk(root, MinSize)`. |
+| 2 | [`run()` main.go:34](../cmd/dupfind/main.go#L34) | Parses flags: `-min-size`, `-workers`, `-hash`, `-json`, `-v`. Validates `-hash` once with `hashing.New` (exit 2 on a typo). |
+| 3 | [`run()` main.go:59](../cmd/dupfind/main.go#L59) | Calls `scan.Walk(root, MinSize)`. |
 | 4 | [`Walk()` scan.go:38](../internal/scan/scan.go#L38) | `filepath.WalkDir` visits every entry. Skips directories, symlinks, devices, files under min size. Records per-entry errors and keeps going. |
 | 5 | [`identity()` scan.go:63](../internal/scan/scan.go#L63) → [inode_unix.go](../internal/scan/inode_unix.go) | For files with link count > 1: (device, inode) already seen → hardlink, skip. |
 | 6 | [`StateOf()` scan.go:70](../internal/scan/scan.go#L70) → [state.go](../internal/scan/state.go) | Records size, mtime, ctime, inode into `File.State`. `sysState()` reads ctime from the OS-specific file. |
-| 7 | [`run()` main.go:58](../cmd/dupfind/main.go#L58) | Calls `dupes.Find(ctx, files, Options{Workers, NewHash})`. `NewHash` (line 60) is a closure returning `hashing.NewHasher().File`. |
+| 7 | [`run()` main.go:66](../cmd/dupfind/main.go#L66) | Calls `dupes.Find(ctx, files, Options{Workers, NewHash})`. `NewHash` (line 68) is a closure returning `hashing.New(algo)`'s `File` method. |
 | 8 | [`Find()` dupes.go:104](../internal/dupes/dupes.go#L104) | `BySize` drops files whose size is unique (never read). Remaining candidates are flattened into one list. |
 | 9 | [producer, dupes.go:125](../internal/dupes/dupes.go#L125) | Sends each candidate on the `jobs` channel; stops early if `ctx` is cancelled; closes `jobs`. |
 | 10 | [workers, dupes.go:140](../internal/dupes/dupes.go#L140) | N goroutines. Each calls `NewHash()` once (its own buffer), then loops over `jobs`, calling `Hasher.File` and sending a `hashResult` on `results`. |
-| 11 | [`Hasher.File()` hashing.go:51](../internal/hashing/hashing.go#L51) | Opens the file. fstat → `StateOf` → must `Same()` the walk-time state ([line 62](../internal/hashing/hashing.go#L62)). |
-| 12 | hashing.go read loop | Reads 1 MiB at a time into the reused buffer, checks `ctx` before each read, feeds SHA-256. |
-| 13 | [hashing.go:93](../internal/hashing/hashing.go#L93) | fstat again: state must be unchanged and bytes read must equal size. Otherwise `scan.ErrChanged`. |
+| 11 | [`Hasher.File()` hashing.go:81](../internal/hashing/hashing.go#L81) | Opens the file. fstat → `StateOf` → must `Same()` the walk-time state ([line 92](../internal/hashing/hashing.go#L92)). |
+| 12 | hashing.go read loop | Reads 1 MiB at a time into the reused buffer, checks `ctx` before each read, feeds the hash (SHA-256 or BLAKE3, via `hash.Hash`). |
+| 13 | [hashing.go:123](../internal/hashing/hashing.go#L123) | fstat again: state must be unchanged and bytes read must equal size. Otherwise `scan.ErrChanged`. |
 | 14 | [closer, dupes.go:152](../internal/dupes/dupes.go#L152) | `wg.Wait()` until every worker exits, then `close(results)`. |
 | 15 | [collector, dupes.go:160](../internal/dupes/dupes.go#L160) | The only writer of shared state. Sorts each result into: changed (skipped), error (recorded), or `byKey[(size, hash)]`. |
 | 16 | [dupes.go:178](../internal/dupes/dupes.go#L178) | Keys with 2+ paths become `Group`s; paths sorted; `Wasted()` summed. |
 | 17 | [dupes.go:189](../internal/dupes/dupes.go#L189) | Groups sorted by wasted bytes, largest first. Returns `Result` and `ctx.Err()`. |
-| 18 | [`run()` main.go:63](../cmd/dupfind/main.go#L63) | Cancelled? Print partial counts, exit 130. |
-| 19 | [`run()` main.go:82](../cmd/dupfind/main.go#L82) | Print JSON, or text with `human()` sizes and the summary line. With `-v`, list skipped files, ignored hardlinks, changed files. |
+| 18 | [`run()` main.go:74](../cmd/dupfind/main.go#L74) | Cancelled? Print partial counts, exit 130. |
+| 19 | [`run()` main.go:93](../cmd/dupfind/main.go#L93) | Print JSON (with `algorithm`), or text with `human()` sizes and the summary line (with `hash`). With `-v`, list skipped files, ignored hardlinks, changed files. |
 
 ---
 
@@ -121,7 +121,7 @@ flowchart TD
 | `internal/scan/inode_unix.go` | `scan` | `fileID`, `identity` | (device, inode) and link count, Unix |
 | `internal/scan/inode_other.go` | `scan` | `fileID`, `identity` | No-op elsewhere |
 | `internal/dupes/dupes.go` | `dupes` | `HashFunc`, `Options`, `Group`, `Wasted`, `Stats`, `Result`, `BySize`, `Find`, `hashResult`, `groupKey` | Size filter, worker pool, grouping, sorting |
-| `internal/hashing/hashing.go` | `hashing` | `Hasher`, `NewHasher`, `File` | SHA-256 with a reused buffer, change checks, cancellation |
+| `internal/hashing/hashing.go` | `hashing` | `Algorithm`, `SHA256`, `BLAKE3`, `Hasher`, `New`, `NewHasher`, `File` | Pluggable hash (SHA-256 or BLAKE3) with a reused buffer, change checks, cancellation |
 
 Build tags decide which `*_linux.go`, `*_darwin.go`, `*_unix.go`, `*_other.go`
 file is compiled; each pair defines the same function, so callers never check
@@ -143,7 +143,8 @@ the OS ([patterns](patterns.md)).
 | `dupes.Group` | dupes.go | `Find` | `run` output |
 | `dupes.Stats` | dupes.go | collector | `run` summary and JSON |
 | `dupes.Result` | dupes.go | `Find` | `run` |
-| `hashing.Hasher` | hashing.go | `NewHasher` (once per worker) | its worker only |
+| `hashing.Algorithm` | hashing.go | `-hash` flag in `run` | `hashing.New`, JSON output |
+| `hashing.Hasher` | hashing.go | `New(algo)` (once per worker) | its worker only |
 
 ---
 
@@ -156,6 +157,9 @@ the OS ([patterns](patterns.md)).
 | `TestWalkMissingRoot` | scan_test.go | bad root is the only fatal error |
 | `TestWalkUnreadableDirIsNotFatal` | scan_test.go | one unreadable folder doesn't stop the walk |
 | `TestHasherFile` | hashing_test.go | correct SHA-256 (known test vectors); buffer reuse is safe |
+| `TestBlake3Vectors` | hashing_test.go | correct BLAKE3 (official test vectors) |
+| `TestNewRejectsUnknownAlgorithm` | hashing_test.go | a bad algorithm name is an error, not a silent default |
+| `TestAlgorithmsDisagree` | hashing_test.go | the two names aren't wired to the same hash |
 | `TestHasherDetectsChange` | hashing_test.go | 4 ways a file can change are all caught |
 | `TestHasherUnchangedFilePasses` | hashing_test.go | no false "changed" on a stable file |
 | `TestHasherStopsWhenCancelled` | hashing_test.go | cancelled ctx reads 0 bytes |
@@ -168,3 +172,4 @@ the OS ([patterns](patterns.md)).
 | `TestWastedBytes` | dupes_test.go | waste = size × (copies − 1) |
 | `BenchmarkFind` | dupes_test.go | throughput at 1 / 2 / 4 / 8 workers |
 | `BenchmarkHasherReuse` | hashing_test.go | allocations per hash with a reused buffer |
+| `BenchmarkAlgorithms` | hashing_test.go | SHA-256 vs BLAKE3 throughput, same file, same Hasher |
