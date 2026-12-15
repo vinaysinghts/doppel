@@ -3,7 +3,7 @@
 // Pipeline:
 //  1. group files by size — files of different sizes cannot be identical
 //  2. hash only files that share a size with at least one other file,
-//     in parallel across a pool of workers (week 2)
+//     in parallel on pool.Run (week 2)
 //  3. group by (size, hash); any group with 2+ paths is a duplicate set
 package dupes
 
@@ -11,10 +11,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"sort"
-	"sync"
 
+	"github.com/vinaysinghts/doppel/internal/pool"
 	"github.com/vinaysinghts/doppel/internal/scan"
 )
 
@@ -96,20 +95,12 @@ type groupKey struct {
 // waste first. If ctx is cancelled it stops early and returns ctx.Err() with
 // whatever was finished so far.
 //
-// Concurrency shape (fan-out / fan-in):
-//
-//	producer ──jobs──▶ N workers ──results──▶ collector (this goroutine)
-//
-// Only the collector touches the maps and Stats, so they need no mutex.
+// Hashing runs on pool.Run (fan-out / fan-in, ADR 0004). The collect function
+// runs on this goroutine only, so the maps and Stats need no mutex.
 func Find(ctx context.Context, files []scan.File, opts Options) (Result, error) {
-	workers := opts.Workers
-	if workers <= 0 {
-		workers = runtime.NumCPU()
-	}
-
 	var res Result
 	res.Stats.FilesScanned = len(files)
-	res.Stats.Workers = workers
+	res.Stats.Workers = pool.Size(opts.Workers)
 
 	var candidates []scan.File
 	for _, fs := range BySize(files) {
@@ -117,63 +108,35 @@ func Find(ctx context.Context, files []scan.File, opts Options) (Result, error) 
 	}
 	res.Stats.Candidates = len(candidates)
 
-	jobs := make(chan scan.File)
-	results := make(chan hashResult, workers)
-
-	// Producer: feeds jobs until done or cancelled, then closes jobs so the
-	// workers' range loops end. The sender closes a channel, never a receiver.
-	go func() {
-		defer close(jobs)
-		for _, f := range candidates {
-			select {
-			case jobs <- f:
-			case <-ctx.Done():
-				return
-			}
+	// Each worker owns one HashFunc (and so one buffer) for its lifetime.
+	newWorker := func() func(context.Context, scan.File) hashResult {
+		hash := opts.NewHash()
+		return func(ctx context.Context, f scan.File) hashResult {
+			sum, n, err := hash(ctx, f)
+			return hashResult{file: f, sum: sum, n: n, err: err}
 		}
-	}()
-
-	// Workers: each owns one HashFunc (and so one buffer) for its lifetime.
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			hash := opts.NewHash()
-			for f := range jobs {
-				sum, n, err := hash(ctx, f)
-				results <- hashResult{file: f, sum: sum, n: n, err: err}
-			}
-		}()
 	}
 
-	// Closer: once every worker has exited, no one can send on results again,
-	// so it is safe to close it and end the collector's range loop.
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	// Collector: the single writer for byKey and Stats. It always drains
-	// results to the end, so workers can never block forever on a send.
 	byKey := make(map[groupKey][]string)
-	for r := range results {
+	collect := func(r hashResult) {
 		res.Stats.BytesHashed += r.n
 		if errors.Is(r.err, scan.ErrChanged) {
 			res.Stats.Changed++
 			res.Changed = append(res.Changed, r.file.Path)
-			continue
+			return
 		}
 		if r.err != nil {
 			if !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, context.DeadlineExceeded) {
 				res.Errors = append(res.Errors, fmt.Errorf("%s: %w", r.file.Path, r.err))
 			}
-			continue
+			return
 		}
 		res.Stats.Hashed++
 		k := groupKey{size: r.file.Size, sum: r.sum}
 		byKey[k] = append(byKey[k], r.file.Path)
 	}
+
+	err := pool.Run(ctx, candidates, opts.Workers, newWorker, collect)
 
 	for k, paths := range byKey {
 		if len(paths) < 2 {
@@ -194,5 +157,5 @@ func Find(ctx context.Context, files []scan.File, opts Options) (Result, error) 
 		return res.Groups[i].Paths[0] < res.Groups[j].Paths[0]
 	})
 	sort.Strings(res.Changed)
-	return res, ctx.Err()
+	return res, err
 }

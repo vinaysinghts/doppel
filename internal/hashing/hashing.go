@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"os"
 
 	"lukechampine.com/blake3"
 
@@ -42,20 +41,28 @@ type Hasher struct {
 	afterRead func()
 }
 
+// NewHash returns a fresh hash.Hash for algo. Chunking uses it to fingerprint
+// chunks with the same algorithms as whole files.
+func NewHash(algo Algorithm) (hash.Hash, error) {
+	switch algo {
+	case SHA256:
+		return sha256.New(), nil
+	case BLAKE3:
+		return blake3.New(32, nil), nil // 32-byte digest, unkeyed: same size as SHA-256
+	default:
+		return nil, fmt.Errorf("unknown hash algorithm %q (want %s or %s)", algo, SHA256, BLAKE3)
+	}
+}
+
 // New returns a Hasher for algo with its own reusable buffer.
 //
 // Every algorithm is plugged in through Go's standard hash.Hash interface, so
 // buffer reuse, change detection and cancellation in File are shared by all of
 // them; adding an algorithm is one case here.
 func New(algo Algorithm) (*Hasher, error) {
-	var h hash.Hash
-	switch algo {
-	case SHA256:
-		h = sha256.New()
-	case BLAKE3:
-		h = blake3.New(32, nil) // 32-byte digest, unkeyed: same size as SHA-256
-	default:
-		return nil, fmt.Errorf("unknown hash algorithm %q (want %s or %s)", algo, SHA256, BLAKE3)
+	h, err := NewHash(algo)
+	if err != nil {
+		return nil, err
 	}
 	return &Hasher{buf: make([]byte, bufSize), h: h}, nil
 }
@@ -79,20 +86,11 @@ func NewHasher() *Hasher {
 // It checks ctx between reads, so cancelling stops even a multi-GB file
 // within one buffer's worth of I/O.
 func (x *Hasher) File(ctx context.Context, f scan.File) (string, int64, error) {
-	file, err := os.Open(f.Path)
+	file, err := scan.OpenStable(f)
 	if err != nil {
 		return "", 0, err
 	}
 	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return "", 0, err
-	}
-	atOpen := scan.StateOf(info)
-	if f.State.Known() && !atOpen.Same(f.State) {
-		return "", 0, fmt.Errorf("before reading: %w", scan.ErrChanged)
-	}
 
 	x.h.Reset()
 	var total int64
@@ -116,12 +114,8 @@ func (x *Hasher) File(ctx context.Context, f scan.File) (string, int64, error) {
 	if x.afterRead != nil {
 		x.afterRead()
 	}
-	info, err = file.Stat()
-	if err != nil {
+	if err := file.Check(total); err != nil {
 		return "", total, err
-	}
-	if total != atOpen.Size || !scan.StateOf(info).Same(atOpen) {
-		return "", total, fmt.Errorf("while reading: %w", scan.ErrChanged)
 	}
 	return hex.EncodeToString(x.h.Sum(nil)), total, nil
 }
