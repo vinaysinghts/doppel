@@ -8,10 +8,12 @@ Architecture diagrams, updated every week: [docs/architecture.md](docs/architect
 Patterns in use and why: [docs/patterns.md](docs/patterns.md)
 Every file and function, one run step by step: [docs/code-map.md](docs/code-map.md)
 
-## dupfind
+## Commands
 
-`cmd/dupfind` finds files with identical content under a directory. Week 1 was
-a single-threaded baseline; Week 2 hashes on a worker pool.
+- `cmd/dupfind` finds files with identical content under a directory. Week 1
+  was a single-threaded baseline; Week 2 hashes on a worker pool.
+- `cmd/chunkstat` measures how much space dedupe would save: whole files vs
+  chunks (fixed-size or FastCDC). It only reads, never changes anything.
 
 ## Run
 
@@ -23,13 +25,21 @@ go run ./cmd/dupfind -workers 4 ~/Downloads   # default: one worker per CPU
 go run ./cmd/dupfind -hash blake3 ~/Downloads  # default: sha256
 ```
 
-Ctrl-C stops promptly, prints how far it got, and exits with status 130.
+```bash
+go run ./cmd/chunkstat ~/Downloads                    # FastCDC, 16/64/256 KiB
+go run ./cmd/chunkstat -mode fixed ~/Downloads        # fixed 64 KiB chunks
+go run ./cmd/chunkstat -min 2 -avg 8 -max 64 ~/Downloads   # smaller chunks
+go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
+```
+
+Both commands: Ctrl-C stops promptly, prints how far it got, and exits with
+status 130.
 
 ## Test and benchmark
 
 ```bash
 go test -race ./...
-go test -run x -bench . -benchmem ./internal/dupes ./internal/hashing
+go test -run x -bench . -benchmem ./internal/...
 ```
 
 ## How it works
@@ -100,7 +110,9 @@ Near-linear to 4 workers, flat from 8: the CPU stops being the limit at ~13 GB/s
 - [ ] Find out why one BLAKE3 worker reaches 5.5 GB/s (arm64 SIMD or hidden goroutines?) ([ADR 0006](docs/decisions/0006-hash-algorithm-fixed-not-auto.md))
 - [ ] Partial hash (first 4 KiB): only if the jq count shows many non-duplicate candidates
 - [ ] Profile with `go test -cpuprofile` and `pprof`
-- [ ] FastCDC chunking and dedupe ratio: whole-file vs fixed vs content-defined
+- [x] FastCDC chunking with golden test; one-byte insert: 99.8% chunks reused vs 0% fixed ([ADR 0007](docs/decisions/0007-fastcdc-content-defined-chunking.md))
+- [x] `chunkstat`: whole-file vs fixed vs FastCDC savings in one pass
+- [ ] `chunkstat` on Downloads: both modes, and averages of 8 / 16 / 64 KiB
 
 ## Open questions
 

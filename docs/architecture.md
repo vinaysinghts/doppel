@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 2 | FastCDC chunking (`internal/chunk`), `chunkstat` measures whole-file vs chunk dedupe; worker pool extracted to generic `pool.Run`; change checks shared via `scan.OpenStable` (ADR 0007) |
 | 2 | Hash algorithm is pluggable via `hash.Hash`: `-hash sha256|blake3`, fixed per run and reported in output (ADR 0006) |
 | 2 | Walk records each file's State; the hasher re-checks it via fstat before and after reading and skips files that changed (ADR 0005) |
 | 2 | Hashing runs on a worker pool (fan-out/fan-in) with one reusable buffer per worker; Ctrl-C cancels via `context` |
@@ -22,7 +23,7 @@ Built parts are solid; planned parts are dashed and grey.
 ```mermaid
 flowchart LR
     cli["dupfind CLI<br/>parallel hashing (weeks 1-2)"]
-    chunk["Chunking engine<br/>FastCDC (week 2)"]
+    chunk["Chunking engine<br/>FastCDC + chunkstat (week 2)"]
     store["Storage engine<br/>log-structured chunks + B+tree index<br/>(weeks 3-4)"]
     api["S3-style REST API<br/>(weeks 5-6)"]
     kafka["Kafka<br/>async GC"]
@@ -39,29 +40,46 @@ flowchart LR
 
     classDef built fill:#E1F5EE,stroke:#0F6E56,color:#085041
     classDef planned fill:#EFEFEF,stroke:#878787,color:#444444,stroke-dasharray:4 3
-    class cli built
-    class chunk,store,api,kafka,redis,k8s,rag planned
+    class cli,chunk built
+    class store,api,kafka,redis,k8s,rag planned
 ```
 
 ---
 
 ## 2. Packages and who imports whom
 
-Imports point one way only. `dupes` never imports `hashing`: `main` passes the
-hash function in, so tests can swap it for a fake.
+Imports point one way only, from commands down to small leaf packages.
+`dupes` never imports `hashing`: `main` passes the hash function in, so tests
+can swap it for a fake. `pool`, `units` and `chunk` import nothing of ours.
 
 ```mermaid
 flowchart TD
-    main["cmd/dupfind<br/>package main"]
-    scan["internal/scan"]
+    dupfind["cmd/dupfind"]
+    chunkstatcmd["cmd/chunkstat"]
     dupes["internal/dupes"]
+    chunkstat["internal/chunkstat"]
     hashing["internal/hashing"]
+    chunk["internal/chunk<br/>FastCDC, fixed"]
+    pool["internal/pool<br/>generic worker pool"]
+    scan["internal/scan<br/>walk, State, OpenStable"]
+    units["internal/units"]
 
-    main --> scan
-    main --> dupes
-    main --> hashing
+    dupfind --> dupes
+    dupfind --> hashing
+    dupfind --> scan
+    dupfind --> units
+    chunkstatcmd --> chunkstat
+    chunkstatcmd --> chunk
+    chunkstatcmd --> hashing
+    chunkstatcmd --> scan
+    chunkstatcmd --> units
+    dupes --> pool
     dupes --> scan
-    hashing -. "NewHash factory: one Hasher per worker<br/>(not imported)" .-> dupes
+    chunkstat --> chunk
+    chunkstat --> hashing
+    chunkstat --> pool
+    chunkstat --> scan
+    hashing --> scan
 ```
 
 ---
@@ -94,7 +112,8 @@ groups. The walk took 0.24 s; hashing is the whole cost.
 
 ## 4. Concurrency: fan-out / fan-in (week 2)
 
-Four kinds of goroutine. Only the collector writes shared state, so there is
+Implemented once in `internal/pool` (`pool.Run`) and used by both `dupes` and
+`chunkstat`. Four kinds of goroutine. Only the collector writes shared state, so there is
 no mutex anywhere. See [ADR 0004](decisions/0004-worker-pool-and-buffer-reuse.md).
 
 ```mermaid
@@ -200,6 +219,35 @@ Real folder (122.4 GiB, warm cache): 1 worker 52.7 s, 4 workers 14.8 s,
 8 workers 10.0 s, 18 workers 10.0 s. Throughput flattens at ~13 GB/s from 8
 workers: past that point the CPU is no longer the bottleneck. Cold-cache run
 pending to locate the SSD ceiling.
+
+---
+
+## 8. Chunking: FastCDC and chunkstat (week 2)
+
+Each worker reads a file once. The splitter cuts it into chunks; each chunk is
+fingerprinted; the file's fingerprint is the hash of its ordered chunk
+fingerprints (each byte hashed once). The collector counts unique files and
+unique chunks. See [ADR 0007](decisions/0007-fastcdc-content-defined-chunking.md).
+
+```mermaid
+flowchart LR
+    file["File<br/>scan.OpenStable"]
+    split["Splitter.Split<br/>buffer = max chunk size<br/>refilled to full before each cut"]
+    cut{"FastCDC cut<br/>skip first min bytes,<br/>strict mask until avg,<br/>loose mask until max"}
+    chash["chunk hash<br/>sha256 or blake3"]
+    refs["manifest<br/>ordered [digest, size]"]
+    fhash["file hash =<br/>hash of chunk digests"]
+    check["Stable.Check<br/>changed? skip file"]
+    coll["collector (single writer)<br/>seen files, seen chunks<br/>stored bytes per level"]
+
+    file --> split --> cut --> chash --> refs --> fhash --> check --> coll
+```
+
+**Why content-defined:** one byte inserted at the start of a 4 MiB file kept
+99.8% of FastCDC chunks and 0% of fixed-size chunks (`TestInsertOneByte`).
+
+**What it measured so far:** synthetic tree 33% / 43% / 66% saved (whole-file /
+fixed / FastCDC); Go install folder 1.2% / 2.6% / 5.3%. Downloads folder pending.
 
 ---
 

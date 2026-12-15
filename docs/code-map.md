@@ -1,78 +1,90 @@
-# Code map: every file, every function, one run end to end
+# Code map: every file, every function, each run end to end
 
-Read this beside the code. Line links point at the code as of the `blake3` branch;
-the map is updated in the same commit as any change to files or functions.
+Read this beside the code. Line links match the `fastcdc` branch; the map is
+updated in the same commit as any change to files or functions.
 
-**Suggested reading order:** `cmd/dupfind/main.go` → `internal/scan/scan.go` →
-`internal/scan/state.go` → `internal/dupes/dupes.go` → `internal/hashing/hashing.go`.
+**Two commands, one set of packages:**
+- `dupfind` finds identical files (whole-file dedupe).
+- `chunkstat` measures how much whole-file vs chunk-level dedupe would save.
+
+**Suggested reading order:** `internal/scan` (walk, State, OpenStable) →
+`internal/pool` → `cmd/dupfind` + `internal/dupes` + `internal/hashing` →
+`internal/chunk` → `cmd/chunkstat` + `internal/chunkstat`.
 
 ---
 
 ## 1. Call graph
 
-Numbers on the arrows are the order things happen in one run. Grey boxes are
-goroutines started inside `Find`, not named functions.
+Numbers on the arrows are the order things happen. Grey boxes are goroutines
+started by `pool.Run`, not named functions.
 
 ```mermaid
 flowchart TD
-    subgraph MAIN["cmd/dupfind/main.go"]
-        main["main()"]
-        run["run()"]
-        newhash["NewHash closure<br/>(defined in run)"]
-        human["human()"]
+    subgraph CMDS["cmd/dupfind/main.go · cmd/chunkstat/main.go"]
+        main["main()<br/>Ctrl-C → ctx"]
+        run["run()<br/>flags, validate, print"]
     end
 
-    subgraph SCAN["internal/scan/scan.go"]
+    subgraph SCAN["internal/scan"]
         walk["Walk()"]
+        identity["identity()<br/>inode_unix / inode_other"]
+        stateof["StateOf() / sysState()<br/>state_linux / darwin / other"]
+        openstable["OpenStable()"]
+        check["Stable.Check()"]
     end
 
-    subgraph STATE["internal/scan/state.go + state_linux / darwin / other.go"]
-        stateof["StateOf()"]
-        sysstate["sysState()<br/>one per OS"]
-        same["State.Same()"]
-        known["State.Known()"]
-    end
-
-    subgraph INODE["internal/scan/inode_unix.go / inode_other.go"]
-        identity["identity()"]
+    subgraph POOL["internal/pool/pool.go"]
+        prun["Run()"]
+        producer["producer"]
+        workers["N workers"]
+        closer["closer"]
     end
 
     subgraph DUPES["internal/dupes/dupes.go"]
         find["Find()"]
         bysize["BySize()"]
-        producer["producer goroutine"]
-        workers["N worker goroutines"]
-        closer["closer goroutine"]
-        collector["collector loop<br/>(inside Find)"]
-        wasted["Group.Wasted()"]
+        dcollect["collect: group by (size, hash)"]
     end
 
     subgraph HASH["internal/hashing/hashing.go"]
-        newhasher["New(algo)<br/>sha256 or blake3"]
+        hnew["New(algo) / NewHash(algo)"]
         hfile["Hasher.File()"]
     end
 
-    main -->|"1. Ctrl-C → ctx"| run
+    subgraph CSTAT["internal/chunkstat/chunkstat.go"]
+        measure["Measure()"]
+        chunkfile["chunkFile()"]
+        ccollect["collect: unique files, unique chunks"]
+    end
+
+    subgraph CHUNK["internal/chunk"]
+        split["Splitter.Split()"]
+        cut["cdc.cut() / fixed cut"]
+    end
+
+    main -->|"1"| run
     run -->|"2"| walk
-    walk -->|"3. per file"| identity
-    walk -->|"4. per file"| stateof
-    stateof --> sysstate
-    run -->|"5"| find
+    walk -->|"3"| identity
+    walk -->|"4"| stateof
+    run -->|"5a dupfind"| find
+    run -->|"5b chunkstat"| measure
     find -->|"6"| bysize
-    find -->|"7"| producer
-    find -->|"8. starts N"| workers
-    find -->|"9"| closer
-    workers -->|"10. once per worker"| newhash
-    newhash -->|"11"| newhasher
-    workers -->|"12. per candidate"| hfile
-    hfile -->|"13. at open and after read"| stateof
-    hfile --> known
-    hfile --> same
-    producer -. "jobs channel" .-> workers
-    workers -. "results channel" .-> collector
-    closer -. "close(results)" .-> collector
-    collector -->|"14. per group"| wasted
-    run -->|"15. print"| human
+    find -->|"7"| prun
+    measure -->|"7"| prun
+    prun --> producer
+    prun --> workers
+    prun --> closer
+    workers -->|"8a dupfind"| hfile
+    workers -->|"8b chunkstat"| chunkfile
+    hnew -. "once per worker" .-> workers
+    hfile -->|"9"| openstable
+    chunkfile -->|"9"| openstable
+    chunkfile -->|"10"| split
+    split -->|"11 per chunk"| cut
+    hfile -->|"12"| check
+    chunkfile -->|"12"| check
+    workers -. "results" .-> dcollect
+    workers -. "results" .-> ccollect
 
     classDef goroutine fill:#EFEFEF,stroke:#878787,color:#444444
     class producer,workers,closer goroutine
@@ -80,96 +92,121 @@ flowchart TD
 
 ---
 
-## 2. One run, step by step
-
-`dupfind -workers 4 ~/Downloads`
+## 2. `dupfind ~/Downloads`, step by step
 
 | # | Where | What happens |
 | --- | --- | --- |
-| 1 | [`main()` main.go:27](../cmd/dupfind/main.go#L27) | `signal.NotifyContext` turns Ctrl-C into a cancelled `ctx`. Calls `run`. |
-| 2 | [`run()` main.go:34](../cmd/dupfind/main.go#L34) | Parses flags: `-min-size`, `-workers`, `-hash`, `-json`, `-v`. Validates `-hash` once with `hashing.New` (exit 2 on a typo). |
-| 3 | [`run()` main.go:59](../cmd/dupfind/main.go#L59) | Calls `scan.Walk(root, MinSize)`. |
-| 4 | [`Walk()` scan.go:38](../internal/scan/scan.go#L38) | `filepath.WalkDir` visits every entry. Skips directories, symlinks, devices, files under min size. Records per-entry errors and keeps going. |
-| 5 | [`identity()` scan.go:63](../internal/scan/scan.go#L63) → [inode_unix.go](../internal/scan/inode_unix.go) | For files with link count > 1: (device, inode) already seen → hardlink, skip. |
-| 6 | [`StateOf()` scan.go:70](../internal/scan/scan.go#L70) → [state.go](../internal/scan/state.go) | Records size, mtime, ctime, inode into `File.State`. `sysState()` reads ctime from the OS-specific file. |
-| 7 | [`run()` main.go:66](../cmd/dupfind/main.go#L66) | Calls `dupes.Find(ctx, files, Options{Workers, NewHash})`. `NewHash` (line 68) is a closure returning `hashing.New(algo)`'s `File` method. |
-| 8 | [`Find()` dupes.go:104](../internal/dupes/dupes.go#L104) | `BySize` drops files whose size is unique (never read). Remaining candidates are flattened into one list. |
-| 9 | [producer, dupes.go:125](../internal/dupes/dupes.go#L125) | Sends each candidate on the `jobs` channel; stops early if `ctx` is cancelled; closes `jobs`. |
-| 10 | [workers, dupes.go:140](../internal/dupes/dupes.go#L140) | N goroutines. Each calls `NewHash()` once (its own buffer), then loops over `jobs`, calling `Hasher.File` and sending a `hashResult` on `results`. |
-| 11 | [`Hasher.File()` hashing.go:81](../internal/hashing/hashing.go#L81) | Opens the file. fstat → `StateOf` → must `Same()` the walk-time state ([line 92](../internal/hashing/hashing.go#L92)). |
-| 12 | hashing.go read loop | Reads 1 MiB at a time into the reused buffer, checks `ctx` before each read, feeds the hash (SHA-256 or BLAKE3, via `hash.Hash`). |
-| 13 | [hashing.go:123](../internal/hashing/hashing.go#L123) | fstat again: state must be unchanged and bytes read must equal size. Otherwise `scan.ErrChanged`. |
-| 14 | [closer, dupes.go:152](../internal/dupes/dupes.go#L152) | `wg.Wait()` until every worker exits, then `close(results)`. |
-| 15 | [collector, dupes.go:160](../internal/dupes/dupes.go#L160) | The only writer of shared state. Sorts each result into: changed (skipped), error (recorded), or `byKey[(size, hash)]`. |
-| 16 | [dupes.go:178](../internal/dupes/dupes.go#L178) | Keys with 2+ paths become `Group`s; paths sorted; `Wasted()` summed. |
-| 17 | [dupes.go:189](../internal/dupes/dupes.go#L189) | Groups sorted by wasted bytes, largest first. Returns `Result` and `ctx.Err()`. |
-| 18 | [`run()` main.go:74](../cmd/dupfind/main.go#L74) | Cancelled? Print partial counts, exit 130. |
-| 19 | [`run()` main.go:93](../cmd/dupfind/main.go#L93) | Print JSON (with `algorithm`), or text with `human()` sizes and the summary line (with `hash`). With `-v`, list skipped files, ignored hardlinks, changed files. |
+| 1 | [`main()` dupfind/main.go:28](../cmd/dupfind/main.go#L28) | `signal.NotifyContext`: Ctrl-C cancels `ctx`. |
+| 2 | [`run()` :35](../cmd/dupfind/main.go#L35) | Flags `-min-size -workers -hash -json -v`; `-hash` validated once ([:53](../cmd/dupfind/main.go#L53)). |
+| 3 | [`scan.Walk` :60](../cmd/dupfind/main.go#L60) → [scan.go:38](../internal/scan/scan.go#L38) | Regular files only; hardlinks skipped via [`identity()` :63](../internal/scan/scan.go#L63); each file's [`State` :70](../internal/scan/scan.go#L70) recorded. |
+| 4 | [`dupes.Find` :67](../cmd/dupfind/main.go#L67) → [dupes.go:100](../internal/dupes/dupes.go#L100) | `BySize` drops unique sizes; candidates go to [`pool.Run` :139](../internal/dupes/dupes.go#L139). |
+| 5 | [pool.go:35](../internal/pool/pool.go#L35) | Producer ([:47](../internal/pool/pool.go#L47)) feeds jobs; N workers ([:62](../internal/pool/pool.go#L62)); closer ([:72](../internal/pool/pool.go#L72)); results read on the caller ([:78](../internal/pool/pool.go#L78)). |
+| 6 | [`Hasher.File` hashing.go:88](../internal/hashing/hashing.go#L88) | `OpenStable` (changed since walk?), read 1 MiB at a time into the reused buffer, `Check` ([:117](../internal/hashing/hashing.go#L117)) (changed while reading?). |
+| 7 | dupes.go `collect` | Single writer: changed → skipped list; error → errors; else `byKey[(size, hash)]`. |
+| 8 | [dupes.go:141](../internal/dupes/dupes.go#L141), [:152](../internal/dupes/dupes.go#L152) | Keys with 2+ paths become groups; paths and groups sorted. |
+| 9 | [`run()` :75](../cmd/dupfind/main.go#L75), [:94](../cmd/dupfind/main.go#L94) | Cancelled → exit 130. Else print JSON or text. |
+
+## 3. `chunkstat ~/Downloads`, step by step
+
+| # | Where | What happens |
+| --- | --- | --- |
+| 1 | [`main()` chunkstat/main.go:30](../cmd/chunkstat/main.go#L30) | Same Ctrl-C handling. |
+| 2 | [`run()` :36](../cmd/chunkstat/main.go#L36) | Flags `-mode -min -avg -max -hash -workers -min-size -json -v`; [`opts.Validate()` :62](../cmd/chunkstat/main.go#L62) rejects bad mode, sizes or hash before reading. |
+| 3 | [`scan.Walk` :68](../cmd/chunkstat/main.go#L68) | Same walk as dupfind. |
+| 4 | [`chunkstat.Measure` :73](../cmd/chunkstat/main.go#L73) → [chunkstat.go:122](../internal/chunkstat/chunkstat.go#L122) | Every file (no size filter: partial overlaps need every file) goes to [`pool.Run` :169](../internal/chunkstat/chunkstat.go#L169). Each worker gets its own Splitter and two hashes. |
+| 5 | [`chunkFile` :181](../internal/chunkstat/chunkstat.go#L181) | [`OpenStable` :183](../internal/chunkstat/chunkstat.go#L183), then [`Split` :191](../internal/chunkstat/chunkstat.go#L191). |
+| 6 | [`Splitter.Split` chunk.go:94](../internal/chunk/chunk.go#L94) | Fill the buffer to max (or EOF), [`cut` :115](../internal/chunk/chunk.go#L115), emit the chunk, keep the tail, repeat. |
+| 7 | [`cdc.cut` fastcdc.go:55](../internal/chunk/fastcdc.go#L55) | Skip `min` bytes; Gear hash `h = h<<1 + gear[b]`; strict mask until `avg`, loose mask until `max`; else forced cut. |
+| 8 | chunkstat.go emit callback | Hash the chunk (digest written straight into a `[32]byte`), append `{digest, size}` to the manifest, feed the digest to the file hash. |
+| 9 | [`s.Check` :207](../internal/chunkstat/chunkstat.go#L207), [`fileH.Sum` :211](../internal/chunkstat/chunkstat.go#L211) | Changed while reading → skipped. Else the file's fingerprint = hash of its chunk digests. |
+| 10 | chunkstat.go `collect` | Single writer: count each file and chunk once in `seenFiles` / `seenChunks`; add stored bytes. |
+| 11 | [`run()` :94](../cmd/chunkstat/main.go#L94) | Print JSON or text: whole-file vs chunk savings, chunk counts, average chunk size. |
 
 ---
 
-## 3. Files at a glance
+## 4. Files at a glance
 
 | File | Package | Functions and types | Job |
 | --- | --- | --- | --- |
-| `cmd/dupfind/main.go` | `main` | `main`, `run`, `human` | Composition root: flags, signals, wiring, output |
+| `cmd/dupfind/main.go` | `main` | `main`, `run` | Find identical files; flags, signals, output |
+| `cmd/chunkstat/main.go` | `main` | `main`, `run` | Measure whole-file vs chunk dedupe |
 | `internal/scan/scan.go` | `scan` | `File`, `Options`, `Result`, `Walk` | Find regular files, skip hardlinks, record state |
 | `internal/scan/state.go` | `scan` | `State`, `StateOf`, `Known`, `Same`, `ErrChanged` | File metadata snapshot and comparison |
-| `internal/scan/state_linux.go` | `scan` | `sysState` | ctime + inode on Linux (`Stat_t.Ctim`) |
-| `internal/scan/state_darwin.go` | `scan` | `sysState` | ctime + inode on macOS (`Stat_t.Ctimespec`) |
-| `internal/scan/state_other.go` | `scan` | `sysState` | No-op elsewhere (Windows) |
-| `internal/scan/inode_unix.go` | `scan` | `fileID`, `identity` | (device, inode) and link count, Unix |
-| `internal/scan/inode_other.go` | `scan` | `fileID`, `identity` | No-op elsewhere |
-| `internal/dupes/dupes.go` | `dupes` | `HashFunc`, `Options`, `Group`, `Wasted`, `Stats`, `Result`, `BySize`, `Find`, `hashResult`, `groupKey` | Size filter, worker pool, grouping, sorting |
-| `internal/hashing/hashing.go` | `hashing` | `Algorithm`, `SHA256`, `BLAKE3`, `Hasher`, `New`, `NewHasher`, `File` | Pluggable hash (SHA-256 or BLAKE3) with a reused buffer, change checks, cancellation |
+| `internal/scan/state_{linux,darwin,other}.go` | `scan` | `sysState` | ctime + inode per OS |
+| `internal/scan/inode_{unix,other}.go` | `scan` | `fileID`, `identity` | (device, inode) and link count |
+| `internal/scan/stable.go` | `scan` | `Stable`, `OpenStable`, `Size`, `Check` | Open a file and verify it didn't change (ADR 0005) |
+| `internal/pool/pool.go` | `pool` | `Size`, `Run[J, R]` | Generic fan-out / fan-in worker pool (ADR 0004) |
+| `internal/dupes/dupes.go` | `dupes` | `HashFunc`, `Options`, `Group`, `Wasted`, `Stats`, `Result`, `BySize`, `Find`, `hashResult`, `groupKey` | Size filter, parallel hashing, grouping |
+| `internal/hashing/hashing.go` | `hashing` | `Algorithm`, `SHA256`, `BLAKE3`, `NewHash`, `Hasher`, `New`, `NewHasher`, `File` | Pluggable whole-file hash with a reused buffer |
+| `internal/chunk/chunk.go` | `chunk` | `Params`, `DefaultParams`, `Validate`, `Chunk`, `Splitter`, `NewFastCDC`, `NewFixed`, `Split` | Streaming splitter, zero-copy chunks |
+| `internal/chunk/fastcdc.go` | `chunk` | `gear`, `cdc`, `newCDC`, `topBits`, `cut` | FastCDC cut-point algorithm (ADR 0007) |
+| `internal/chunkstat/chunkstat.go` | `chunkstat` | `Mode`, `Options`, `Validate`, `Digest`, `ref`, `fileResult`, `Report`, `FileSavings`, `ChunkSavings`, `AvgChunk`, `Measure`, `chunkFile` | Whole-file and chunk dedupe measurement |
+| `internal/units/units.go` | `units` | `Bytes` | Human-readable sizes |
 
-Build tags decide which `*_linux.go`, `*_darwin.go`, `*_unix.go`, `*_other.go`
-file is compiled; each pair defines the same function, so callers never check
-the OS ([patterns](patterns.md)).
+Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
+`*_other.go` set; each defines the same function, so callers never check the OS.
 
 ---
 
-## 4. Data types: who creates them, who uses them
+## 5. Data types: who creates them, who uses them
 
 | Type | Defined in | Created by | Used by |
 | --- | --- | --- | --- |
-| `scan.File` | scan.go | `Walk` | `Find`, workers, `Hasher.File` |
-| `scan.State` | state.go | `StateOf` (in `Walk` and `Hasher.File`) | `Hasher.File` via `Same` |
-| `scan.Result` | scan.go | `Walk` | `run` (Files, Errors, Hardlinks) |
-| `dupes.Options` | dupes.go | `run` | `Find` |
-| `dupes.HashFunc` | dupes.go | `NewHash` closure → `Hasher.File` | workers |
-| `hashResult` | dupes.go | workers | collector |
-| `groupKey` | dupes.go | collector | collector (`byKey` map) |
-| `dupes.Group` | dupes.go | `Find` | `run` output |
-| `dupes.Stats` | dupes.go | collector | `run` summary and JSON |
-| `dupes.Result` | dupes.go | `Find` | `run` |
-| `hashing.Algorithm` | hashing.go | `-hash` flag in `run` | `hashing.New`, JSON output |
-| `hashing.Hasher` | hashing.go | `New(algo)` (once per worker) | its worker only |
+| `scan.File` | scan.go | `Walk` | `Find`, `Measure`, workers |
+| `scan.State` | state.go | `StateOf` | `OpenStable`, `Stable.Check` |
+| `scan.Stable` | stable.go | `OpenStable` | `Hasher.File`, `chunkFile` |
+| `dupes.Options` / `HashFunc` | dupes.go | dupfind `run` | `Find` |
+| `hashResult` | dupes.go | dupes workers | dupes `collect` |
+| `dupes.Group`, `Stats`, `Result` | dupes.go | `Find` | dupfind output |
+| `hashing.Algorithm` | hashing.go | `-hash` flag | `New`, `NewHash`, output |
+| `hashing.Hasher` | hashing.go | `New` (once per worker) | its worker only |
+| `chunk.Params` | chunk.go | `-min -avg -max` flags | `NewFastCDC`, `Validate` |
+| `chunk.Splitter` | chunk.go | `NewFastCDC` / `NewFixed` (once per worker) | its worker only |
+| `chunk.Chunk` | chunk.go | `Split` | emit callback only (Data is borrowed) |
+| `chunkstat.Options` | chunkstat.go | chunkstat `run` | `Measure` |
+| `chunkstat.Digest`, `ref` | chunkstat.go | `chunkFile` | `collect` (map keys) |
+| `fileResult` | chunkstat.go | `chunkFile` | chunkstat `collect` |
+| `chunkstat.Report` | chunkstat.go | `Measure` | chunkstat output |
 
 ---
 
-## 5. Tests: what each one proves
+## 6. Tests: what each one proves
 
 | Test | File | Proves |
 | --- | --- | --- |
-| `TestWalk` | scan_test.go | min-size filter, empty files and symlinks skipped |
+| `TestWalk` | scan_test.go | min-size filter; empty files and symlinks skipped |
 | `TestWalkSkipsHardlinks` | scan_test.go | extra links skipped, real copies kept |
-| `TestWalkMissingRoot` | scan_test.go | bad root is the only fatal error |
+| `TestWalkMissingRoot` | scan_test.go | a bad root is the only fatal error |
 | `TestWalkUnreadableDirIsNotFatal` | scan_test.go | one unreadable folder doesn't stop the walk |
-| `TestHasherFile` | hashing_test.go | correct SHA-256 (known test vectors); buffer reuse is safe |
-| `TestBlake3Vectors` | hashing_test.go | correct BLAKE3 (official test vectors) |
-| `TestNewRejectsUnknownAlgorithm` | hashing_test.go | a bad algorithm name is an error, not a silent default |
-| `TestAlgorithmsDisagree` | hashing_test.go | the two names aren't wired to the same hash |
+| `TestRunProcessesEveryJobOnce` | pool_test.go | no lost or duplicated jobs at 1 / 3 / 16 workers; one newWorker per worker |
+| `TestRunCancelReturnsAndLeaksNothing` | pool_test.go | cancel returns within 2 s, no goroutine left behind |
+| `TestSize` | pool_test.go | `<= 0` means one worker per CPU |
+| `TestHasherFile` | hashing_test.go | correct SHA-256 (test vectors); buffer reuse is safe |
+| `TestBlake3Vectors` | hashing_test.go | correct BLAKE3 (official vectors) |
+| `TestNewRejectsUnknownAlgorithm` | hashing_test.go | a bad algorithm name is an error |
+| `TestAlgorithmsDisagree` | hashing_test.go | the two names aren't wired to one hash |
 | `TestHasherDetectsChange` | hashing_test.go | 4 ways a file can change are all caught |
 | `TestHasherUnchangedFilePasses` | hashing_test.go | no false "changed" on a stable file |
 | `TestHasherStopsWhenCancelled` | hashing_test.go | cancelled ctx reads 0 bytes |
 | `TestFind` | dupes_test.go | grouping, sorting, size filter; same output at 1 and 4 workers |
 | `TestFindHashErrorIsNotFatal` | dupes_test.go | one failing file doesn't stop the run |
 | `TestFindSkipsChangedFiles` | dupes_test.go | changed files stay out of groups, aren't errors |
-| `TestFindRealFileChangedAfterWalk` | dupes_test.go | end to end: real walk + real hasher catch an edit |
+| `TestFindRealFileChangedAfterWalk` | dupes_test.go | real walk + real hasher catch an edit |
 | `TestFindOneHasherPerWorker` | dupes_test.go | factory called once per worker, not per file |
-| `TestFindCancelStopsAndLeaksNothing` | dupes_test.go | cancel returns within 2 s, no goroutine left behind |
+| `TestFindCancelStopsAndLeaksNothing` | dupes_test.go | cancel through `Find` leaks nothing |
 | `TestWastedBytes` | dupes_test.go | waste = size × (copies − 1) |
-| `BenchmarkFind` | dupes_test.go | throughput at 1 / 2 / 4 / 8 workers |
+| `TestSplitCoversInputExactly` | chunk_test.go | chunks reassemble the input exactly, no gaps or overlaps, sizes 0 to 3 MiB |
+| `TestCDCChunkSizesWithinBounds` | chunk_test.go | every chunk in [min, max]; average near target |
+| `TestSplitIgnoresReadSizes` | chunk_test.go | same boundaries whether bytes arrive 1 at a time, in halves, or whole |
+| `TestInsertOneByte` | chunk_test.go | after a 1-byte insert: FastCDC reuses 99.8%, fixed 0% (start) / 49.9% (middle) |
+| `TestParamsValidate` | chunk_test.go | bad min / avg / max rejected |
+| `TestEmitErrorStopsSplit` | chunk_test.go | an error from the callback (e.g. ctx) stops the split |
+| `TestGolden` | golden_test.go | Gear table and chunk boundaries unchanged (format freeze) |
+| `TestMeasureRanksTheThreeLevels` | chunkstat_test.go | FastCDC > fixed > whole-file savings on a known tree |
+| `TestMeasureSameResultAnyWorkerCount` | chunkstat_test.go | same report at 1 / 2 / 8 workers |
+| `TestMeasureRejectsBadOptions` | chunkstat_test.go | bad mode, params or hash fail before work |
+| `TestBytes` | units_test.go | human-readable sizes |
+| `BenchmarkFind` | dupes_test.go | whole-file throughput at 1 / 2 / 4 / 8 workers |
 | `BenchmarkHasherReuse` | hashing_test.go | allocations per hash with a reused buffer |
-| `BenchmarkAlgorithms` | hashing_test.go | SHA-256 vs BLAKE3 throughput, same file, same Hasher |
+| `BenchmarkAlgorithms` | hashing_test.go | SHA-256 vs BLAKE3, same file |
+| `BenchmarkSplit` | chunk_test.go | FastCDC vs fixed splitting speed |

@@ -7,7 +7,7 @@ changes a pattern.
 | Week | Patterns added |
 | --- | --- |
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
-| 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge |
+| 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
 ---
 
@@ -80,6 +80,15 @@ changes a pattern.
   knee by measuring, then stop adding.
 - **Rejected:** a goroutine per file (unbounded open files and memory).
 
+### Generic worker pool
+- **Where:** `pool.Run[J, R]`, used by `dupes.Find` and `chunkstat.Measure`.
+- **Why:** the producer / workers / closer / collector code is the trickiest in
+  the repo (see the Experiment 2 deadlock). Written once with generics, tested
+  once for leaks and cancellation, reused everywhere. `newWorker` gives each
+  goroutine private state; `collect` runs on the caller, so no mutex.
+- **Rejected:** copying the 40 lines into each package (bugs fixed in one copy
+  but not the other).
+
 ### Single writer (share memory by communicating)
 - **Where:** the collector loop in `dupes.Find` is the only code that touches
   `byKey` and `Stats`.
@@ -112,6 +121,38 @@ changes a pattern.
 ---
 
 ## Performance patterns
+
+### Rolling hash (Gear)
+- **Where:** `chunk/fastcdc.go`: `h = h<<1 + gear[b]` per byte.
+- **Why:** finding cut points needs a hash of "the last N bytes" at every
+  position. Recomputing it is O(N) per byte; a rolling hash updates in O(1).
+  Gear is the cheapest rolling hash: one shift, one table lookup, one add.
+
+### Normalized chunking
+- **Where:** `cdc.cut`: strict mask (`log2(avg)+2` bits) before `avg`, loose mask
+  (`log2(avg)-2`) after.
+- **Why:** with one mask, chunk sizes follow an exponential distribution (many
+  tiny, some huge). Two masks pull sizes toward the average, so the index has
+  fewer tiny entries. Measured: 9.4 KiB average for an 8 KiB target.
+
+### Zero-copy callback
+- **Where:** `Splitter.Split` passes `Chunk.Data` as a slice of its own buffer.
+- **Why:** copying every chunk would touch every byte twice. The contract (valid
+  only during the callback) is documented and the tests hash inside it.
+- **Risk:** keeping the slice is a silent bug: the next chunk overwrites it.
+
+### Fingerprint of fingerprints
+- **Where:** `chunkstat.chunkFile` hashes the ordered chunk digests to get the
+  whole-file digest.
+- **Why:** each byte is hashed once, not twice. Correct because chunk boundaries
+  depend only on content: equal files give equal chunk lists. The same idea as
+  a Merkle root, and as a file manifest in the storage engine.
+
+### Raw-byte map keys
+- **Where:** `chunkstat.Digest` (`[32]byte`) as the key of the seen-chunks map.
+- **Why:** a hex string is 64 bytes plus a string header; the array is 32 bytes,
+  comparable, and needs no allocation. With millions of chunks, it halves the
+  index memory.
 
 ### Per-worker resource reuse
 - **Where:** `hashing.Hasher` keeps one buffer and one hash state; each worker
@@ -152,6 +193,12 @@ changes a pattern.
   swapped mid-read can't fool them.
 - **Rejected:** filesystem snapshots (per-OS, privileged), file locks (advisory).
 
+### Shared verification helper
+- **Where:** `scan.OpenStable` / `Stable.Check`, used by `hashing.Hasher.File`
+  and `chunkstat`.
+- **Why:** every reader must apply the same "did this file change?" checks
+  (ADR 0005). One helper means one place to get it right.
+
 ### Sentinel error
 - **Where:** `scan.ErrChanged`, checked with `errors.Is` in the collector.
 - **Why:** "changed during scan" isn't a failure; it needs different handling
@@ -191,6 +238,18 @@ changes a pattern.
 - **Why:** "file modified while being read" is a race in real life. The hook
   runs between the last read and the final check, so the test reproduces it
   deterministically. Unexported, so production callers can't touch it.
+
+### Golden test (format freeze)
+- **Where:** `chunk/golden_test.go`.
+- **Why:** chunk boundaries are a storage format. The test pins the Gear table
+  and the exact chunk sizes for a fixed input; any change, even a "harmless"
+  refactor, fails loudly. Verified by changing one table value and watching it fail.
+
+### Read-size independence test
+- **Where:** `TestSplitIgnoresReadSizes` (with `testing/iotest` one-byte, half
+  and data+EOF readers).
+- **Why:** files return full reads, networks return short ones. Boundaries must
+  not depend on that, or the same content uploaded two ways would not dedupe.
 
 ### Goroutine leak test
 - **Where:** `TestFindCancelStopsAndLeaksNothing`.
