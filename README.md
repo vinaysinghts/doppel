@@ -112,7 +112,8 @@ Near-linear to 4 workers, flat from 8: the CPU stops being the limit at ~13 GB/s
 - [ ] Profile with `go test -cpuprofile` and `pprof`
 - [x] FastCDC chunking with golden test; one-byte insert: 99.8% chunks reused vs 0% fixed ([ADR 0007](docs/decisions/0007-fastcdc-content-defined-chunking.md))
 - [x] `chunkstat`: whole-file vs fixed vs FastCDC savings in one pass
-- [ ] `chunkstat` on Downloads: both modes, and averages of 8 / 16 / 64 KiB
+- [x] `chunkstat` on Downloads (201 GiB): whole-file 25.6% saved; FastCDC 4/16/128 46.7% vs fixed 22 KiB 38.6% at equal chunk size; fixed wins at ~85 KiB (36.8% vs 34.9%, unexplained)
+- [ ] Break chunkstat savings down by file extension to explain the 85 KiB result
 
 ## Open questions
 

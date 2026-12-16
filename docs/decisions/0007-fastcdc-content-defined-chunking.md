@@ -1,6 +1,6 @@
 # 0007: FastCDC content-defined chunking
 
-**Status:** accepted (Week 2); real-folder measurement pending
+**Status:** accepted (Week 2); default sizes to change to 4/16/128 KiB (below)
 
 ## Problem
 Whole-file dedupe (dupfind) only saves space when files are 100% identical. Two
@@ -55,7 +55,49 @@ whole-file 1.2%, fixed 2.6%, FastCDC 5.3%. Small, but FastCDC doubles fixed.
 22 GB/s. Chunking adds about one SHA-256-worth of CPU per byte, so it should
 roughly halve single-worker throughput; parallel workers hide it.
 
-**Pending:** Downloads folder, both modes, and averages of 8 / 16 / 64 KiB.
+**Downloads folder** (16 Dec 2026; 10,673 files, 201.4 GiB, 18 workers, BLAKE3,
+warm cache; ~17-19 s per run, ~12 GB/s, so chunking costs nothing extra).
+Whole-file dedupe: 7,480 unique files, 149.8 GiB stored, **25.6% saved**.
+
+| Mode | Actual avg chunk | Unique chunks | Stored | Saved |
+| --- | --- | --- | --- | --- |
+| fixed 64 KiB | 63.9 KiB | 2.07 M | 126.2 GiB | 37.3% |
+| fixed 85 KiB | 84.7 KiB | 1.58 M | 127.3 GiB | 36.8% |
+| FastCDC 16/64/256 | 85.0 KiB | 1.75 M | 131.1 GiB | 34.9% |
+| fixed 22 KiB | 22.0 KiB | 5.90 M | 123.7 GiB | 38.6% |
+| **FastCDC 4/16/128** | 22.0 KiB | **5.55 M** | **107.4 GiB** | **46.7%** |
+
+What the data says:
+1. **The configured average is nominal.** Actual averages ran ~1.33x the
+   target (85 vs 64 KiB, 22 vs 16 KiB): the cut search starts after `min`
+   (= avg/4) and still needs about one average to find a boundary. Compare
+   modes at equal *actual* averages, never equal settings.
+2. **At ~22 KiB, FastCDC wins on both axes:** 16.3 GiB less stored than fixed
+   (46.7% vs 38.6%) with 6% fewer index entries. 42 GiB more saved than
+   whole-file dedupe.
+3. **At ~85 KiB, fixed wins by 1.9 points.** Unexplained so far (below).
+4. **Smaller chunks save much more but cost index entries:** 5.55 M vs 1.75 M
+   unique chunks. At ~48 bytes per index entry, ~270 MB vs ~85 MB of index
+   for this folder. Worth it on disk; matters if the index must fit in RAM.
+
+**Investigating "fixed wins at 85 KiB": hypotheses so far**
+- *Prediction "FastCDC wins slightly at equal size":* half wrong (true at
+  22 KiB, false at 85 KiB).
+- *Hypothesis "in-place edits hurt variable-size chunks" (an edit lands in a
+  larger-than-average chunk):* **rejected.** 64 MiB file, 50 in-place edits of
+  100 bytes: FastCDC 16/64/256 stored 3.59 MiB new vs fixed 85 KiB 4.07 MiB;
+  edited chunks averaged 78 KiB. Normalized chunking keeps sizes tight. Same
+  run, 50 inserts: fixed 58.4 MiB new, FastCDC 4.1 MiB (shift resistance
+  confirmed).
+- *Open:* the difference is 3.8 GiB in 201 GiB; it is likely concentrated in a
+  few file types. Next step: break savings down by file extension.
+
+## Decision update
+For the Release 2 chunk store, use **FastCDC 4/16/128 KiB** (~22 KiB actual):
+highest savings measured, fewer chunks than fixed at the same size, and
+resistant to inserts. The index-size cost (~48 bytes per unique chunk) is an
+input to the storage-engine ADR. `DefaultParams` stays 16/64/256 for now,
+because changing it changes `TestGolden`; switch it when the store is built.
 
 ## Consequences
 - Every chunk needs an index entry: memory and metadata now scale with chunk
