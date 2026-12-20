@@ -1,0 +1,31 @@
+# Retrieval eval set for the synthetic incident corpus (testdata/triage/incidents).
+# "relevant" lists every document that answers the question.
+#
+# Easy: shares distinctive words with the answer.
+{"question": "backup failing with ENOSPC", "relevant": ["inc-001"]}
+{"question": "CRC32C mismatch when restoring after a power outage", "relevant": ["inc-002", "runbook-001"]}
+{"question": "replication lag RPO alert", "relevant": ["inc-003"]}
+{"question": "backup-agent killed out of memory", "relevant": ["inc-004"]}
+{"question": "x509 certificate has expired", "relevant": ["inc-005", "runbook-002"]}
+{"question": "Stale file handle on NFS target", "relevant": ["inc-006"]}
+{"question": "iSCSI I/O timeout multipath", "relevant": ["inc-007"]}
+{"question": "dedupe ratio dropped after encryption", "relevant": ["inc-008"]}
+{"question": "snapshot consolidation timed out", "relevant": ["inc-009"]}
+{"question": "p99 write latency spikes during compaction", "relevant": ["inc-010"]}
+{"question": "NTP clock skew retention", "relevant": ["inc-011"]}
+{"question": "second disk failed during RAID rebuild", "relevant": ["inc-012"]}
+#
+# Hard: paraphrased, few shared words. Keyword search is expected to miss some;
+# these are what embeddings must fix.
+{"question": "disk full, nightly jobs erroring out", "relevant": ["inc-001"]}
+{"question": "corrupted data after the machine lost power", "relevant": ["inc-002", "runbook-001"]}
+{"question": "DR copy is hours behind production", "relevant": ["inc-003"]}
+{"question": "process got terminated by the kernel for using too much RAM", "relevant": ["inc-004"]}
+{"question": "clients suddenly can't talk to the server, TLS handshake errors", "relevant": ["inc-005", "runbook-002"]}
+{"question": "mounted share errors out after the storage team changed the export", "relevant": ["inc-006"]}
+{"question": "storage space shrinking much faster than usual, savings vanished", "relevant": ["inc-008"]}
+{"question": "VMs have dozens of delta disks and the datastore keeps growing", "relevant": ["inc-009"]}
+{"question": "ingest slows down for 20 minutes every few hours", "relevant": ["inc-010"]}
+{"question": "recent restore points disappeared, audit says they expired", "relevant": ["inc-011"]}
+{"question": "how do I fix a half-written record at the end of the log", "relevant": ["runbook-001", "inc-002"]}
+{"question": "how to replace the server cert without taking agents down", "relevant": ["runbook-002"]}

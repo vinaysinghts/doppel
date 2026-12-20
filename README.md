@@ -14,6 +14,9 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
   was a single-threaded baseline; Week 2 hashes on a worker pool.
 - `cmd/chunkstat` measures how much space dedupe would save: whole files vs
   chunks (fixed-size or FastCDC). It only reads, never changes anything.
+- `cmd/triage` searches past incidents and runbooks, and measures search
+  quality on an eval set: the retrieval half of the AI failure-triage
+  assistant ([ADR 0008](docs/decisions/0008-triage-assistant-retrieval.md)).
 
 ## Run
 
@@ -32,7 +35,12 @@ go run ./cmd/chunkstat -min 2 -avg 8 -max 64 ~/Downloads   # smaller chunks
 go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 ```
 
-Both commands: Ctrl-C stops promptly, prints how far it got, and exits with
+```bash
+go run ./cmd/triage search "backup failing no space left"
+go run ./cmd/triage eval -v        # recall@1/3/5 and MRR on testdata/triage
+```
+
+dupfind and chunkstat: Ctrl-C stops promptly, prints how far it got, and exits with
 status 130.
 
 ## Test and benchmark

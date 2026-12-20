@@ -124,12 +124,30 @@ flowchart TD
 
 ---
 
+## 3b. `triage eval`, step by step
+
+| # | Where | What happens |
+| --- | --- | --- |
+| 1 | [`run()` :30](../cmd/triage/main.go#L30) | Pick the subcommand: `search` or `eval`. |
+| 2 | [`runEval()` :92](../cmd/triage/main.go#L92) | Parse `-corpus -evals -v`. |
+| 3 | [`index()` :47](../cmd/triage/main.go#L47) → [`corpus.Load` :37](../internal/corpus/corpus.go#L37) | Read every `.md` file: title, `key: value` metadata, `---`, body. Duplicate IDs are an error. Sorted by ID. |
+| 4 | [`search.NewBM25` :44](../internal/search/bm25.go#L44) | [`Tokenize` :118](../internal/search/bm25.go#L118) each document; build the inverted index (term → documents and counts) and document lengths. |
+| 5 | [`evalset.Load` :27](../internal/evalset/evalset.go#L27) | Read the JSON Lines questions, each with its relevant document IDs. |
+| 6 | [`evalset.Run` :75](../internal/evalset/evalset.go#L75) | For each question call the searcher (a closure over the index), find the rank of the first relevant ID, add up recall@k and 1/rank. |
+| 7 | [`BM25.Search` :66](../internal/search/bm25.go#L66) | Score only documents containing a query word: IDF × saturated term frequency, normalised by length. Sort, ties by document order. |
+| 8 | `runEval` | Print recall@1/3/5, MRR, and (with `-v`) every missed question. |
+
+`triage search` is steps 1, 3, 4 and 7, then prints the top k.
+
+---
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |
 | --- | --- | --- | --- |
 | `cmd/dupfind/main.go` | `main` | `main`, `run` | Find identical files; flags, signals, output |
 | `cmd/chunkstat/main.go` | `main` | `main`, `run` | Measure whole-file vs chunk dedupe |
+| `cmd/triage/main.go` | `main` | `main`, `run`, `index`, `runSearch`, `runEval` | Search incidents; score search on the eval set (ADR 0008) |
 | `internal/scan/scan.go` | `scan` | `File`, `Options`, `Result`, `Walk` | Find regular files, skip hardlinks, record state |
 | `internal/scan/state.go` | `scan` | `State`, `StateOf`, `Known`, `Same`, `ErrChanged` | File metadata snapshot and comparison |
 | `internal/scan/state_{linux,darwin,other}.go` | `scan` | `sysState` | ctime + inode per OS |
@@ -142,6 +160,9 @@ flowchart TD
 | `internal/chunk/fastcdc.go` | `chunk` | `gear`, `cdc`, `newCDC`, `topBits`, `cut` | FastCDC cut-point algorithm (ADR 0007) |
 | `internal/chunkstat/chunkstat.go` | `chunkstat` | `Mode`, `Options`, `Validate`, `Digest`, `ref`, `fileResult`, `Report`, `FileSavings`, `ChunkSavings`, `AvgChunk`, `Measure`, `chunkFile` | Whole-file and chunk dedupe measurement |
 | `internal/units/units.go` | `units` | `Bytes` | Human-readable sizes |
+| `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
+| `internal/search/bm25.go` | `search` | `Hit`, `BM25`, `posting`, `NewBM25`, `Search`, `Tokenize` | Keyword search, the retrieval baseline |
+| `internal/evalset/evalset.go` | `evalset` | `Case`, `Load`, `Searcher`, `Result`, `Miss`, `Run` | recall@k and MRR for any search function |
 
 Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 `*_other.go` set; each defines the same function, so callers never check the OS.
@@ -167,6 +188,11 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `chunkstat.Digest`, `ref` | chunkstat.go | `chunkFile` | `collect` (map keys) |
 | `fileResult` | chunkstat.go | `chunkFile` | chunkstat `collect` |
 | `chunkstat.Report` | chunkstat.go | `Measure` | chunkstat output |
+| `corpus.Document` | corpus.go | `Load` | `index`, output (ID, title) |
+| `search.BM25`, `Hit` | bm25.go | `NewBM25` / `Search` | triage `searcher` closure |
+| `evalset.Case` | evalset.go | `evalset.Load` | `Run` |
+| `evalset.Searcher` | evalset.go | triage `runEval` (closure) | `Run`; later embeddings and hybrid plug in here |
+| `evalset.Result`, `Miss` | evalset.go | `Run` | triage output |
 
 ---
 
@@ -206,6 +232,19 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestMeasureSameResultAnyWorkerCount` | chunkstat_test.go | same report at 1 / 2 / 8 workers |
 | `TestMeasureRejectsBadOptions` | chunkstat_test.go | bad mode, params or hash fail before work |
 | `TestBytes` | units_test.go | human-readable sizes |
+| `TestLoad` | corpus_test.go | title, lowercased metadata keys, body; non-.md ignored; sorted by ID |
+| `TestLoadRejectsBadFiles` | corpus_test.go | missing title or bad metadata line is an error |
+| `TestLoadRejectsDuplicateIDs` | corpus_test.go | two files with one ID rejected |
+| `TestShippedCorpusLoads` | corpus_test.go | the shipped test corpus always parses |
+| `TestTokenize` | bm25_test.go | lowercasing, stopwords, keeps `vmkernel.log` and `io_timeout` whole, keeps "no" |
+| `TestSearchRanksRareTermsFirst` | bm25_test.go | a rare word outweighs a repeated common word; no-overlap docs not returned |
+| `TestSearchPenalisesLongDocuments` | bm25_test.go | length normalisation (b) works |
+| `TestSearchNoOverlapReturnsNothing` | bm25_test.go | no fake hits |
+| `TestSearchIsDeterministic` | bm25_test.go | ties always in the same order |
+| `TestRunMetrics` | evalset_test.go | recall@1/3/5 and MRR computed exactly on a hand-checked case |
+| `TestLoad` | evalset_test.go | JSONL with comments and blank lines |
+| `TestLoadRejectsIncompleteCases` | evalset_test.go | a question without answers rejected |
+| `TestShippedEvalsReferenceRealDocs` | evalset_test.go | every ID in the eval set exists (a typo can't pose as a miss) |
 | `BenchmarkFind` | dupes_test.go | whole-file throughput at 1 / 2 / 4 / 8 workers |
 | `BenchmarkHasherReuse` | hashing_test.go | allocations per hash with a reused buffer |
 | `BenchmarkAlgorithms` | hashing_test.go | SHA-256 vs BLAKE3, same file |

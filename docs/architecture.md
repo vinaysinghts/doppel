@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| AI-1 | Triage assistant retrieval: `internal/corpus`, BM25 in `internal/search`, `internal/evalset`, `cmd/triage` (ADR 0008) |
 | 2 | FastCDC chunking (`internal/chunk`), `chunkstat` measures whole-file vs chunk dedupe; worker pool extracted to generic `pool.Run`; change checks shared via `scan.OpenStable` (ADR 0007) |
 | 2 | Hash algorithm is pluggable via `hash.Hash`: `-hash sha256|blake3`, fixed per run and reported in output (ADR 0006) |
 | 2 | Walk records each file's State; the hasher re-checks it via fstat before and after reading and skips files that changed (ADR 0005) |
@@ -29,7 +30,7 @@ flowchart LR
     kafka["Kafka<br/>async GC"]
     redis["Redis<br/>metadata cache"]
     k8s["Kubernetes operator<br/>(weeks 7-8)"]
-    rag["RAG + tool calling<br/>(weeks 9-10)"]
+    rag["Triage assistant<br/>BM25 + evals built; embeddings,<br/>LLM, tools next (AI track)"]
 
     cli --> chunk --> store
     api --> store
@@ -248,6 +249,35 @@ flowchart LR
 
 **What it measured so far:** synthetic tree 33% / 43% / 66% saved (whole-file /
 fixed / FastCDC); Go install folder 1.2% / 2.6% / 5.3%. Downloads folder pending.
+
+---
+
+## 9. Triage assistant (AI track)
+
+Retrieval first, measured from day one ([ADR 0008](decisions/0008-triage-assistant-retrieval.md)).
+Solid boxes are built; dashed are next.
+
+```mermaid
+flowchart LR
+    docs["Incident and runbook .md files<br/>corpus.Load"]
+    bm25["BM25 inverted index<br/>search.NewBM25"]
+    emb["Embeddings + vector index"]
+    hybrid["Hybrid merge<br/>reciprocal rank fusion"]
+    llm["LLM answer<br/>cites document IDs,<br/>says 'no match' if unsure"]
+    tools["Tools: search_incidents,<br/>get_document, search_logs"]
+    evals["Eval set<br/>recall@k, MRR"]
+
+    docs --> bm25 --> hybrid --> llm
+    docs -.-> emb -.-> hybrid
+    llm -.-> tools
+    evals -. "judges every change" .-> hybrid
+
+    classDef planned fill:#EFEFEF,stroke:#878787,color:#444444,stroke-dasharray:4 3
+    class emb,hybrid,llm,tools planned
+```
+
+First result: recall@3 100% on 14 synthetic documents, which means the test
+is too easy. Next: distractors, then embeddings.
 
 ---
 

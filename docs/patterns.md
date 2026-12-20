@@ -7,6 +7,7 @@ changes a pattern.
 | Week | Patterns added |
 | --- | --- |
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
+| AI-1 | Eval-driven development, baseline first, inverted index, test-data integrity test |
 | 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
 ---
@@ -251,6 +252,11 @@ changes a pattern.
 - **Why:** files return full reads, networks return short ones. Boundaries must
   not depend on that, or the same content uploaded two ways would not dedupe.
 
+### Test-data integrity test
+- **Where:** `TestShippedEvalsReferenceRealDocs`, `TestShippedCorpusLoads`.
+- **Why:** a typo in an eval file's document ID would silently count as a
+  search miss and corrupt the metric. Test the test data.
+
 ### Goroutine leak test
 - **Where:** `TestFindCancelStopsAndLeaksNothing`.
 - **Why:** blocks every worker inside a fake hash, cancels, then checks that
@@ -267,6 +273,29 @@ changes a pattern.
   for one path.
 - **Why:** reproduces "file deleted between walk and hash" without races or
   real filesystem tricks. Possible only because of the strategy pattern above.
+
+---
+
+## AI / retrieval patterns
+
+### Eval-driven development
+- **Where:** `internal/evalset`, `testdata/triage/evals.jsonl`, `triage eval`.
+- **Why:** retrieval quality can't be judged by trying a few queries. A fixed
+  set of questions with known answers turns "seems better" into recall@k and
+  MRR numbers, and every change must beat the previous numbers
+  ([ADR 0008](decisions/0008-triage-assistant-retrieval.md)).
+- **Lesson already:** 100% on 14 documents meant the test was too easy, not
+  that search was good. Evals need distractors.
+
+### Baseline first
+- **Where:** BM25 (`internal/search`) before any embeddings or LLM.
+- **Why:** without a cheap, well-understood baseline, no improvement can be
+  claimed. BM25 is what Elasticsearch and Lucene use by default.
+
+### Inverted index
+- **Where:** `search.BM25.postings`: term → list of (document, count).
+- **Why:** a query only touches documents that contain its words, instead of
+  scanning every document. The same structure behind every search engine.
 
 ---
 
