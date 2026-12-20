@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 3 | Storage engine step 1: append-only segment log (`internal/segment`) with CRC32C records, group commit, torn-tail recovery; `segbench` measures durable writes (ADR 0009) |
 | AI-1 | Triage assistant retrieval: `internal/corpus`, BM25 in `internal/search`, `internal/evalset`, `cmd/triage` (ADR 0008) |
 | 2 | FastCDC chunking (`internal/chunk`), `chunkstat` measures whole-file vs chunk dedupe; worker pool extracted to generic `pool.Run`; change checks shared via `scan.OpenStable` (ADR 0007) |
 | 2 | Hash algorithm is pluggable via `hash.Hash`: `-hash sha256|blake3`, fixed per run and reported in output (ADR 0006) |
@@ -25,7 +26,7 @@ Built parts are solid; planned parts are dashed and grey.
 flowchart LR
     cli["dupfind CLI<br/>parallel hashing (weeks 1-2)"]
     chunk["Chunking engine<br/>FastCDC + chunkstat (week 2)"]
-    store["Storage engine<br/>log-structured chunks + B+tree index<br/>(weeks 3-4)"]
+    store["Storage engine<br/>segment log built;<br/>B+tree index next (weeks 3-4)"]
     api["S3-style REST API<br/>(weeks 5-6)"]
     kafka["Kafka<br/>async GC"]
     redis["Redis<br/>metadata cache"]
@@ -51,7 +52,7 @@ flowchart LR
 
 Imports point one way only, from commands down to small leaf packages.
 `dupes` never imports `hashing`: `main` passes the hash function in, so tests
-can swap it for a fake. `pool`, `units` and `chunk` import nothing of ours.
+can swap it for a fake. `pool`, `units`, `chunk`, `segment` and the triage packages import nothing of ours.
 
 ```mermaid
 flowchart TD
@@ -64,7 +65,17 @@ flowchart TD
     pool["internal/pool<br/>generic worker pool"]
     scan["internal/scan<br/>walk, State, OpenStable"]
     units["internal/units"]
+    segbench["cmd/segbench"]
+    segment["internal/segment<br/>append-only log, group commit"]
+    triage["cmd/triage"]
+    corpus["internal/corpus"]
+    search["internal/search<br/>BM25"]
+    evalset["internal/evalset"]
 
+    segbench --> segment
+    triage --> corpus
+    triage --> search
+    triage --> evalset
     dupfind --> dupes
     dupfind --> hashing
     dupfind --> scan
@@ -278,6 +289,59 @@ flowchart LR
 
 First result: recall@3 100% on 14 synthetic documents, which means the test
 is too easy. Next: distractors, then embeddings.
+
+---
+
+## 10. Storage engine: the segment log (week 3)
+
+Data half of the store ([ADR 0009](decisions/0009-segment-log-and-durability.md)).
+The index (next) maps fingerprint → Location and is written only after the
+data is durable.
+
+```mermaid
+flowchart LR
+    subgraph writers["concurrent Put callers"]
+        p1["Put A"]
+        p2["Put B"]
+        p3["Put C"]
+    end
+    app["append under mu<br/>WriteAt at size<br/>page cache only"]
+    leader["syncTo: queue on syncMu<br/>leader fsyncs up to 'written'<br/>followers find durable ≥ pos"]
+    disk[("seg-00000001.log (sealed)<br/>seg-00000002.log (active)")]
+    idx["index entry<br/>(next step)"]
+
+    p1 --> app
+    p2 --> app
+    p3 --> app
+    app --> leader --> disk
+    leader -. "ack, then" .-> idx
+
+    classDef planned fill:#EFEFEF,stroke:#878787,color:#444444,stroke-dasharray:4 3
+    class idx planned
+```
+
+Record: `magic | length | CRC32C | fingerprint(32) | data`.
+
+```mermaid
+flowchart TD
+    open["Open(dir)"] --> list["list seg-*.log, open all"]
+    list --> last["scan the last segment record by record"]
+    last --> ok{"all valid?"}
+    ok -- yes --> ready["ready"]
+    ok -- no --> after{"valid records<br/>after the bad one?"}
+    after -- "no: torn tail" --> cut["truncate, fsync"] --> ready
+    after -- "yes: corruption" --> strict{"Strict?"}
+    strict -- yes --> refuse["ErrCorrupt, file untouched"]
+    strict -- no --> save["save tail to .dropped-OFFSET,<br/>report ValidAfterCut"] --> cut
+```
+
+| Event | What protects us |
+| --- | --- |
+| Power cut mid-record | CRC fails → truncated on Open; the record was never acked |
+| New segment file lost | directory fsynced at creation |
+| fsync fails (EIO) | log poisoned until reopen (fsyncgate) |
+| Bit rot in an old record | CRC check on every Read and Scan → ErrCorrupt |
+| Crash between data and index | orphan chunk, later GC; never a dangling pointer |
 
 ---
 

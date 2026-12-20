@@ -7,6 +7,7 @@ changes a pattern.
 | Week | Patterns added |
 | --- | --- |
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
+| 3 | Append-only log, segmented log, checksummed framing, group commit (leader/follower), write-then-ack, data before pointer, fail-stop on fsync error, point-in-time recovery, crash-injection test, exhaustive truncation test |
 | AI-1 | Eval-driven development, baseline first, inverted index, test-data integrity test |
 | 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
@@ -69,6 +70,14 @@ changes a pattern.
 ---
 
 ## Concurrency patterns
+
+### Group commit (leader/follower)
+- **Where:** `segment.Log.syncTo`: callers queue on `syncMu`; the leader
+  fsyncs everything written so far; followers find `durable >= pos` and
+  return without an fsync.
+- **Why:** one fsync costs the same for 1 record or 100. Measured: 64
+  writers, 119 fsyncs for 2000 Puts, 7.8× throughput, but median latency
+  went up 8×. No timer, so a lone writer never waits for a batch.
 
 ### Worker pool (fan-out / fan-in)
 - **Where:** `dupes.Find`: a producer sends candidates on `jobs`, N workers
@@ -181,6 +190,43 @@ changes a pattern.
 
 ## Reliability patterns
 
+### Append-only, segmented log
+- **Where:** `internal/segment`: records only ever appended; full segments
+  sealed and a new file started ([ADR 0009](decisions/0009-segment-log-and-durability.md)).
+- **Why:** sequential writes are fastest, a crash can only damage the tail of
+  the last file, and old data is never half-overwritten. Segments make space
+  reclamation possible later (GC rewrites one segment at a time).
+- **Seen in:** Kafka, LSM-trees (RocksDB WAL and SSTables), Bitcask, ZFS ZIL.
+
+### Checksummed record framing
+- **Where:** `segment/record.go`: `magic | length | CRC32C | fingerprint | data`.
+- **Why:** turns "the disk returned something" into "the disk returned what
+  we wrote". The CRC covers the length too, so a bad length can't mislead the
+  reader.
+
+### Write-then-ack (durability before acknowledgement)
+- **Where:** `Log.Put` returns only after an fsync covers the record.
+- **Why:** an ack is a promise. Acking from the page cache would lose
+  "successful" writes on power loss.
+
+### Data before pointer
+- **Where:** rule for the index (next step): write the index entry only after
+  `Put` returns.
+- **Why:** a crash in between leaves an orphan (wasted space, GC cleans it),
+  never a pointer to data that isn't there.
+
+### Fail-stop on fsync error
+- **Where:** `Log.failed`, set when an fsync or write fails; every later call
+  returns it.
+- **Why:** after a failed fsync, a retry can falsely succeed (fsyncgate).
+  Stop and recover from what's actually on disk.
+
+### Point-in-time recovery
+- **Where:** `Log.recoverTail`: keep records up to the first bad one;
+  save and report anything valid after it; `Strict` refuses instead.
+- **Why:** unsynced records can reach disk out of order; anything after a gap
+  was never acked. Same default as RocksDB.
+
 ### Optimistic concurrency (record a version, validate after use)
 - **Where:** `scan.State` recorded in `scan.Walk`; `hashing.Hasher.File`
   re-checks it via `fstat` on the open handle before and after reading
@@ -229,6 +275,18 @@ changes a pattern.
 ---
 
 ## Testing patterns
+
+### Crash-injection test (real process kill)
+- **Where:** `TestCrashKeepsAcknowledgedRecords`: re-runs the test binary as
+  a child that Puts and prints acks; SIGKILLs it; every ack must read back.
+- **Why:** the only honest test of "acked means kept". Lesson: SIGKILL never
+  tore a write; power loss does, hence the next pattern.
+
+### Exhaustive truncation / bit-flip test
+- **Where:** `TestTornTailEveryCut` (every byte position of the last record),
+  `TestRecordRoundTripAndRejectsDamage` (every bit of a record).
+- **Why:** the input space is small enough to cover completely, so cover it
+  instead of sampling.
 
 ### Table-driven tests
 - **Where:** `TestFind`, `TestWalk`.

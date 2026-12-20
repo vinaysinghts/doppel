@@ -141,12 +141,31 @@ flowchart TD
 
 ---
 
+## 3c. `Log.Put` and `Open`, step by step (`internal/segment`)
+
+| # | Where | What happens |
+| --- | --- | --- |
+| 1 | [`Open` :108](../internal/segment/segment.go#L108) | List `seg-*.log`, open each; none → [`startSegment` :234](../internal/segment/segment.go#L234) creates segment 1 and fsyncs the directory. |
+| 2 | [`recoverTail` :167](../internal/segment/segment.go#L167) | [`decode` :59](../internal/segment/record.go#L59) records in the last segment until one fails. Clean end → done. |
+| 3 | `recoverTail` | Bad record: look for valid ones after it. None → torn tail. Some → Strict returns ErrCorrupt; default saves the tail to `.dropped-OFFSET`. Then truncate and fsync. |
+| 4 | [`Put` :331](../internal/segment/segment.go#L331) → [`append` :270](../internal/segment/segment.go#L270) | Under `mu`: if the record won't fit, [`rotate` :307](../internal/segment/segment.go#L307) (fsync old, new file, fsync dir). [`encode` :47](../internal/segment/record.go#L47) into the reused buffer, one `WriteAt` at `size`. Returns the Location and logical end position. |
+| 5 | [`syncTo` :345](../internal/segment/segment.go#L345) | Already durable → return. Else queue on `syncMu`; check again (a leader may have covered us); snapshot `active` and `written`; fsync outside `mu` so appends continue; raise `durable`. |
+| 6 | `syncTo` | fsync error → `failed` set; every later call returns it (fsyncgate). |
+| 7 | [`Read` :393](../internal/segment/segment.go#L393) | `ReadAt` header + data at the Location, verify CRC. |
+| 8 | [`Scan` :418](../internal/segment/segment.go#L418) | Every segment, every record, in order, CRC checked: how the index will be rebuilt. |
+
+`segbench` ([`bench` :100](../cmd/segbench/main.go#L100)) runs N Puts across W
+goroutines and reads [`Stats` :460](../internal/segment/segment.go#L460) for the fsync count.
+
+---
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |
 | --- | --- | --- | --- |
 | `cmd/dupfind/main.go` | `main` | `main`, `run` | Find identical files; flags, signals, output |
 | `cmd/chunkstat/main.go` | `main` | `main`, `run` | Measure whole-file vs chunk dedupe |
+| `cmd/segbench/main.go` | `main` | `main`, `run`, `bench`, `result` | Durable Puts/s, fsyncs, latency at 1–64 writers |
 | `cmd/triage/main.go` | `main` | `main`, `run`, `index`, `runSearch`, `runEval` | Search incidents; score search on the eval set (ADR 0008) |
 | `internal/scan/scan.go` | `scan` | `File`, `Options`, `Result`, `Walk` | Find regular files, skip hardlinks, record state |
 | `internal/scan/state.go` | `scan` | `State`, `StateOf`, `Known`, `Same`, `ErrChanged` | File metadata snapshot and comparison |
@@ -160,6 +179,8 @@ flowchart TD
 | `internal/chunk/fastcdc.go` | `chunk` | `gear`, `cdc`, `newCDC`, `topBits`, `cut` | FastCDC cut-point algorithm (ADR 0007) |
 | `internal/chunkstat/chunkstat.go` | `chunkstat` | `Mode`, `Options`, `Validate`, `Digest`, `ref`, `fileResult`, `Report`, `FileSavings`, `ChunkSavings`, `AvgChunk`, `Measure`, `chunkFile` | Whole-file and chunk dedupe measurement |
 | `internal/units/units.go` | `units` | `Bytes` | Human-readable sizes |
+| `internal/segment/record.go` | `segment` | `Fingerprint`, `checksum`, `encode`, `decode` | Record framing with CRC32C (ADR 0009) |
+| `internal/segment/segment.go` | `segment` | `Location`, `Options`, `Recovery`, `Stats`, `Log`, `Open`, `recoverTail`, `startSegment`, `syncDir`, `Append`, `append`, `rotate`, `Sync`, `Put`, `syncTo`, `storeMax`, `Read`, `Scan`, `Close` | Append-only segment log, group commit, recovery |
 | `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
 | `internal/search/bm25.go` | `search` | `Hit`, `BM25`, `posting`, `NewBM25`, `Search`, `Tokenize` | Keyword search, the retrieval baseline |
 | `internal/evalset/evalset.go` | `evalset` | `Case`, `Load`, `Searcher`, `Result`, `Miss`, `Run` | recall@k and MRR for any search function |
@@ -188,6 +209,9 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `chunkstat.Digest`, `ref` | chunkstat.go | `chunkFile` | `collect` (map keys) |
 | `fileResult` | chunkstat.go | `chunkFile` | chunkstat `collect` |
 | `chunkstat.Report` | chunkstat.go | `Measure` | chunkstat output |
+| `segment.Location` | segment.go | `append` | caller of `Put` (the index, next) → `Read` |
+| `segment.Recovery` | segment.go | `Open` | caller: log or alert on `ValidAfterCut` |
+| `segment.Log` | segment.go | `Open` | shared by all writers (safe for concurrent use) |
 | `corpus.Document` | corpus.go | `Load` | `index`, output (ID, title) |
 | `search.BM25`, `Hit` | bm25.go | `NewBM25` / `Search` | triage `searcher` closure |
 | `evalset.Case` | evalset.go | `evalset.Load` | `Run` |
@@ -232,6 +256,17 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestMeasureSameResultAnyWorkerCount` | chunkstat_test.go | same report at 1 / 2 / 8 workers |
 | `TestMeasureRejectsBadOptions` | chunkstat_test.go | bad mode, params or hash fail before work |
 | `TestBytes` | units_test.go | human-readable sizes |
+| `TestRecordRoundTripAndRejectsDamage` | segment_test.go | every single-bit flip and every truncation of a record is detected |
+| `TestPutReadReopen` | segment_test.go | 100 records read back before and after reopen; Put after Close fails |
+| `TestRotationAcrossSegments` | segment_test.go | records span many segments; Scan after reopen returns all, in order |
+| `TestTornTailEveryCut` | segment_test.go | cut at every byte of the last record → 4 kept, next write lands at the cut |
+| `TestGarbageTailIsTruncated` | segment_test.go | zeros after the end are cut off |
+| `TestMidLogCorruption` | segment_test.go | bad record + valid after: Strict refuses; default saves the tail and reports |
+| `TestReadDetectsCorruption` | segment_test.go | Read and Scan return ErrCorrupt for a damaged record |
+| `TestGroupCommitSharesFsyncs` | segment_test.go | 32 writers on a slow disk: far fewer fsyncs than Puts, all readable |
+| `TestFsyncFailureIsSticky` | segment_test.go | after a failed fsync the log refuses work even when the disk "recovers" |
+| `TestRejectsOversizedRecord` | segment_test.go | data over 64 MiB rejected |
+| `TestCrashKeepsAcknowledgedRecords` | segment_test.go | child SIGKILLed mid-write, 5 rounds: every acked record reads back |
 | `TestLoad` | corpus_test.go | title, lowercased metadata keys, body; non-.md ignored; sorted by ID |
 | `TestLoadRejectsBadFiles` | corpus_test.go | missing title or bad metadata line is an error |
 | `TestLoadRejectsDuplicateIDs` | corpus_test.go | two files with one ID rejected |
