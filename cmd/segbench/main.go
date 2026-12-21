@@ -35,6 +35,7 @@ type result struct {
 	MBPerSec     float64 `json:"mb_per_sec"`
 	P50ms        float64 `json:"p50_ms"`
 	P99ms        float64 `json:"p99_ms"`
+	P999ms       float64 `json:"p999_ms"`
 }
 
 func main() {
@@ -48,7 +49,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fl.SetOutput(stderr)
 	dir := fl.String("dir", "", "parent folder for test logs (default: system temp)")
 	writersFlag := fl.String("writers", "1,4,16,64", "comma-separated writer counts")
-	n := fl.Int("n", 4000, "Puts per run")
+	n := fl.Int("n", 4000, "Puts per run (p99.9 needs 10000+ to mean much)")
 	sizeKiB := fl.Int("size", 16, "record size in KiB (FastCDC 4/16/128 averages ~22)")
 	asJSON := fl.Bool("json", false, "JSON output")
 	if err := fl.Parse(args); err != nil {
@@ -83,10 +84,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if !*asJSON {
 			if len(results) == 1 {
 				fmt.Fprintf(stdout, "%d Puts of %d KiB each, every Put waits for fsync\n\n", *n, *sizeKiB)
-				fmt.Fprintf(stdout, "%7s %8s %10s %9s %8s %9s %9s\n", "writers", "fsyncs", "puts/fsync", "puts/s", "MB/s", "p50 ms", "p99 ms")
+				fmt.Fprintf(stdout, "%7s %8s %10s %9s %8s %9s %9s %9s\n", "writers", "fsyncs", "puts/fsync", "puts/s", "MB/s", "p50 ms", "p99 ms", "p99.9 ms")
 			}
-			fmt.Fprintf(stdout, "%7d %8d %10.1f %9.0f %8.1f %9.2f %9.2f\n",
-				r.Writers, r.Fsyncs, r.PutsPerFsync, r.PutsPerSec, r.MBPerSec, r.P50ms, r.P99ms)
+			fmt.Fprintf(stdout, "%7d %8d %10.1f %9.0f %8.1f %9.2f %9.2f %9.2f\n",
+				r.Writers, r.Fsyncs, r.PutsPerFsync, r.PutsPerSec, r.MBPerSec, r.P50ms, r.P99ms, r.P999ms)
 		}
 	}
 	if *asJSON {
@@ -180,5 +181,6 @@ feed:
 		MBPerSec:     float64(n) * float64(size) / elapsed.Seconds() / 1e6,
 		P50ms:        pct(0.50),
 		P99ms:        pct(0.99),
+		P999ms:       pct(0.999),
 	}, nil
 }

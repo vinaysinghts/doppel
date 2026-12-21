@@ -111,7 +111,29 @@ Throughput ×7.8 from 1 to 64 writers, but **median latency ×8**: a Put now
 waits for the fsync in progress *and* its own batch. Group commit trades
 latency for throughput. The VM's fsync is ~0.2 ms; on a Mac with
 F_FULLFSYNC it's milliseconds, so expect lower absolute numbers and bigger
-batching gains. Mac results to be added.
+batching gains.
+
+### segbench, 18-CPU Mac, internal SSD, F_FULLFSYNC (21 Dec 2026)
+4000 Puts × 16 KiB:
+
+| writers | fsyncs | Puts/fsync | Puts/s | MB/s | p50 ms | p99 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4000 | 1.0 | 327 | 5.4 | 3.00 | 4.15 |
+| 4 | 1603 | 2.5 | 806 | 13.2 | 5.92 | 8.07 |
+| 16 | 498 | 8.0 | 2,323 | 38.1 | 6.98 | 9.95 |
+| 64 | 142 | 28.2 | 6,995 | 114.6 | 8.11 | 19.02 |
+
+- One durable flush costs **~3 ms** on the Mac, ~15× the VM: F_FULLFSYNC makes
+  the SSD empty its own cache, which is what makes it honest.
+- **Throughput ×21.4** from 1 to 64 writers (VM: ×7.8). Group commit pays off
+  more when the flush is expensive.
+- The flush cost is **fixed, not per byte**: 1 record per flush took ~3.1 ms,
+  28 records (~450 KiB) took ~4.0 ms (0.572 s / 142 flushes).
+- 114.6 MB/s is a small fraction of what the SSD can stream: the limit is
+  flushes per second (~250), not bandwidth.
+- Latency: p50 ×2.7, p99 ×4.6. A Put arriving mid-flush waits for that flush
+  to finish, then for its own: about two flush times.
+- Still rising at 64 writers (Puts/fsync not levelling off): not saturated.
 
 ## Known limits (deliberate, for now)
 - Recovery and Scan read a whole segment into memory (≤ 256 MiB).
@@ -120,8 +142,10 @@ batching gains. Mac results to be added.
 - Records over 64 MiB rejected (FastCDC max chunk is 128 KiB).
 
 ## Interview angle
-"Put returns after fsync, and concurrent Puts share the fsync. I measured it:
-7.8× throughput at 64 writers, but median latency went up 8×, because group
+"Put returns after fsync, and concurrent Puts share the fsync. On my Mac a
+durable flush costs about 3 ms whether it carries 16 KiB or 450 KiB, so one
+writer gets 327 Puts/s; 64 writers share flushes 28 at a time and get 6,995,
+21× more. The price: median latency went from 3 to 8 ms, because group
 commit trades latency for throughput. A failed fsync poisons the log because
 of fsyncgate. Recovery truncates at the first bad record, but if valid
 records follow, it's corruption, not a crash: it saves the bytes and alerts,
