@@ -135,6 +135,15 @@ batching gains.
   to finish, then for its own: about two flush times.
 - Still rising at 64 writers (Puts/fsync not levelling off): not saturated.
 
+### Tests on the Mac (21 Dec 2026, -race)
+- Group commit test: 640 Puts, 28 fsyncs (22.9 per fsync; VM: 33).
+- SIGKILL test, 5 rounds: 300 / 500 / 700 / 900 / 1100 acked; 307 / 506 /
+  708 / 907 / 1109 on disk; up to 27 segments; **0 bytes cut every round**,
+  same as Linux. A few more records on disk than acked each time: written
+  and fsynced, but killed before the ack was printed. That's allowed: an
+  ack is a promise of "at least this", never "exactly this". The caller
+  retries, and dedupe makes the retry free (same fingerprint).
+
 ## Known limits (deliberate, for now)
 - Recovery and Scan read a whole segment into memory (≤ 256 MiB).
 - No lock against two processes opening the same directory.
