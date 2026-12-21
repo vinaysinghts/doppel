@@ -10,6 +10,7 @@ changes a pattern.
 | 3 | Append-only log, segmented log, checksummed framing, group commit (leader/follower), write-then-ack, data before pointer, fail-stop on fsync error, point-in-time recovery, crash-injection test, exhaustive truncation test |
 | 3 | Rebuildable cache (log as source of truth), checkpoint + replay, atomic file replace, checkpoint barrier, batching (one fsync per file), first-writer-wins with orphans, end-to-end verification |
 | 3 | Structured logging, correlation ID (run_id), injected logger, stdout/stderr split, time accounting per stage (with idle), cheap-when-off logging |
+| 3 | Profiling behind flags (CPU, heap, block, mutex, trace, live pprof), profile paths logged with run_id, runtime health in progress logs |
 | AI-1 | Eval-driven development, baseline first, inverted index, test-data integrity test |
 | 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
@@ -421,6 +422,20 @@ changes a pattern.
 - **Where:** `stages` in `cmd/doppel`, `Batch.HashTime` and friends.
 - **Why:** "it's slow" becomes "65% fsync wait" or "26% idle". Idle =
   workers × wall − busy time: the part a profiler of busy code never shows.
+
+### Profiling behind flags, logged
+- **Where:** `cmd/doppel/prof.go`: `-cpuprofile`, `-memprofile`,
+  `-blockprofile`, `-mutexprofile`, `-trace`, `-pprof-addr`
+  ([ADR 0012](decisions/0012-profiling.md)).
+- **Why:** the stage table says which stage; pprof says which function or
+  lock. Logging each file's path with the run's `run_id` keeps evidence tied
+  to the run. Off by default: sampling costs a little, and a live pprof
+  endpoint exposes internals.
+
+### Runtime health in progress logs
+- **Where:** `runtimeAttrs`: goroutines, live heap, GC runs, GC pause, GC CPU.
+- **Why:** a goroutine leak or a growing heap shows up in the log long before
+  it becomes a crash.
 
 ### Cheap when off
 - **Where:** `logger.Enabled` check before building per-file attributes.

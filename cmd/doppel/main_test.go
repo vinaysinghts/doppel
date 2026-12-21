@@ -101,3 +101,45 @@ func TestReingestAndVerify(t *testing.T) {
 		t.Fatalf("verify exit %d:\n%s%s", code, out.String(), logs.String())
 	}
 }
+
+// Every profile flag must produce a non-empty file and a "profile written"
+// log line telling the reader how to open it.
+func TestIngestWritesProfiles(t *testing.T) {
+	tree, store, out := writeTree(t), filepath.Join(t.TempDir(), "store"), t.TempDir()
+	files := map[string]string{
+		"cpu": filepath.Join(out, "cpu.pprof"), "allocs": filepath.Join(out, "mem.pprof"),
+		"block": filepath.Join(out, "block.pprof"), "mutex": filepath.Join(out, "mutex.pprof"),
+		"trace": filepath.Join(out, "run.trace"),
+	}
+	var stdout, logs bytes.Buffer
+	code := run(context.Background(), []string{"ingest", "-store", store, "-progress", "0",
+		"-cpuprofile", files["cpu"], "-memprofile", files["allocs"], "-blockprofile", files["block"],
+		"-mutexprofile", files["mutex"], "-trace", files["trace"], tree}, &stdout, &logs)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, logs.String())
+	}
+	for kind, path := range files {
+		st, err := os.Stat(path)
+		if err != nil || st.Size() == 0 {
+			t.Errorf("%s profile missing or empty: %v", kind, err)
+		}
+		if !strings.Contains(logs.String(), "kind="+kind+" path="+path) {
+			t.Errorf("no log line for the %s profile", kind)
+		}
+	}
+	if !strings.Contains(logs.String(), "gc_runs=") {
+		t.Error("finish log lacks runtime numbers")
+	}
+}
+
+func TestLiveProfileServer(t *testing.T) {
+	tree, store := writeTree(t), filepath.Join(t.TempDir(), "store")
+	var stdout, logs bytes.Buffer
+	if code := run(context.Background(), []string{"ingest", "-store", store, "-progress", "0",
+		"-pprof-addr", "127.0.0.1:0", tree}, &stdout, &logs); code != 0 {
+		t.Fatalf("exit %d: %s", code, logs.String())
+	}
+	if !strings.Contains(logs.String(), "msg=\"live profiles\" ") || !strings.Contains(logs.String(), "/debug/pprof/") {
+		t.Fatalf("no live-profiles log line:\n%s", logs.String())
+	}
+}

@@ -8,6 +8,10 @@
 // text|json, -log-file PATH. Logs go to stderr by default; the final report
 // goes to stdout. At debug level every file and every batch is logged.
 //
+// Profiling (all commands): -cpuprofile, -memprofile, -blockprofile,
+// -mutexprofile, -trace FILE, or -pprof-addr localhost:6060 for live
+// profiles. Progress logs include heap, GC and goroutine numbers.
+//
 // ingest writes real data: a folder with 50% duplicate content needs about
 // half its size free in DIR. Start with a small folder.
 package main
@@ -192,6 +196,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	every := fl.Duration("progress", 5*time.Second, "log progress this often (0 = off)")
 	slow := fl.Duration("slow", time.Second, "warn about any file slower than this (0 = off)")
 	lf := addLogFlags(fl)
+	pf := addProfFlags(fl)
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
@@ -210,6 +215,12 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	defer closeLog()
+	stopProf, err := pf.start(logger)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: profiling: %v\n", err)
+		return 2
+	}
+	defer stopProf() // runs before closeLog, so "profile written" lines are logged
 	nw := pool.Size(*workers)
 	logger.Info("ingest started", "store", *dir, "path", fl.Arg(0), "workers", nw,
 		"chunk_kib", fmt.Sprintf("%d/%d/%d", *minK, *avgK, *maxK))
@@ -260,10 +271,11 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				if totalBytes > 0 {
 					pct = 100 * float64(b) / float64(totalBytes)
 				}
-				logger.Info("progress", "files", fmt.Sprintf("%d/%d", files, len(walk.Files)),
+				attrs := []any{"files", fmt.Sprintf("%d/%d", files, len(walk.Files)),
 					"read", units.Bytes(b), "done_pct", fmt.Sprintf("%.1f", pct),
 					"mb_per_s", fmt.Sprintf("%.0f", float64(b)/secs/1e6),
-					"new_bytes", units.Bytes(doneNew.Load()), "orphans", s.Stats().Orphans)
+					"new_bytes", units.Bytes(doneNew.Load()), "orphans", s.Stats().Orphans}
+				logger.Info("progress", append(attrs, runtimeAttrs()...)...)
 			case <-stopProgress:
 				return
 			}
@@ -340,9 +352,9 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	printStages(stdout, total.t, elapsed, nw, files)
 
-	logger.Info("ingest finished", "files", files, "bytes", total.bytes, "new_bytes", total.newBytes,
+	logger.Info("ingest finished", append([]any{"files", files, "bytes", total.bytes, "new_bytes", total.newBytes,
 		"new_chunks", total.newChunks, "dup_chunks", total.dups, "orphans", st.Orphans,
-		"fsyncs", st.Log.Syncs, "errors", len(errs), "took", elapsed.Round(time.Millisecond))
+		"fsyncs", st.Log.Syncs, "errors", len(errs), "took", elapsed.Round(time.Millisecond)}, runtimeAttrs()...)...)
 	switch {
 	case ctx.Err() != nil:
 		fmt.Fprintln(stderr, "doppel: interrupted; everything reported above is durable")
@@ -418,6 +430,7 @@ func stats(args []string, stdout, stderr io.Writer) int {
 	fl.SetOutput(stderr)
 	dir := fl.String("store", "", "store folder")
 	lf := addLogFlags(fl)
+	pf := addProfFlags(fl)
 	if err := fl.Parse(args); err != nil || *dir == "" {
 		fmt.Fprintln(stderr, "usage: doppel stats -store DIR")
 		return 2
@@ -428,6 +441,12 @@ func stats(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	defer closeLog()
+	stopProf, err := pf.start(logger)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: profiling: %v\n", err)
+		return 2
+	}
+	defer stopProf()
 	s, err := openStore(*dir, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
@@ -458,6 +477,7 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fl.SetOutput(stderr)
 	dir := fl.String("store", "", "store folder")
 	lf := addLogFlags(fl)
+	pf := addProfFlags(fl)
 	if err := fl.Parse(args); err != nil || *dir == "" {
 		fmt.Fprintln(stderr, "usage: doppel verify -store DIR")
 		return 2
@@ -468,6 +488,12 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	defer closeLog()
+	stopProf, err := pf.start(logger)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: profiling: %v\n", err)
+		return 2
+	}
+	defer stopProf()
 	s, err := openStore(*dir, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)

@@ -189,6 +189,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `cmd/dupfind/main.go` | `main` | `main`, `run` | Find identical files; flags, signals, output |
 | `cmd/chunkstat/main.go` | `main` | `main`, `run` | Measure whole-file vs chunk dedupe |
 | `cmd/doppel/main.go` | `main` | `main`, `run`, `logFlags`, `addLogFlags`, `newLogger`, `openStore`, `stages`, `ingest`, `printStages`, `ingestFile`, `stats`, `verify` | Store a folder as deduplicated chunks; inspect and verify the store |
+| `cmd/doppel/prof.go` | `main` | `profFlags`, `addProfFlags`, `start`, `writeProfile`, `runtimeAttrs` | Profilers behind flags, live pprof server, runtime health numbers (ADR 0012) |
 | `cmd/segbench/main.go` | `main` | `main`, `run`, `bench`, `result` | Durable Puts/s, fsyncs, latency at 1–64 writers |
 | `cmd/triage/main.go` | `main` | `main`, `run`, `index`, `runSearch`, `runEval` | Search incidents; score search on the eval set (ADR 0008) |
 | `internal/scan/scan.go` | `scan` | `File`, `Options`, `Result`, `Walk` | Find regular files, skip hardlinks, record state |
@@ -317,6 +318,8 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestIngestJSONLogsTraceTheRun` | cmd/doppel main_test.go | every log line is JSON with one run_id; start → file → batch → checkpoint → finish all logged; report has the stage table |
 | `TestIngestRejectsBadLogFlags` | cmd/doppel main_test.go | bad -log-level / -log-format exit 2 |
 | `TestReingestAndVerify` | cmd/doppel main_test.go | second ingest writes nothing; verify passes |
+| `TestIngestWritesProfiles` | cmd/doppel main_test.go | each profile flag writes a non-empty file and logs its path; finish log has runtime numbers |
+| `TestLiveProfileServer` | cmd/doppel main_test.go | -pprof-addr starts the server and logs its URL |
 | `TestLoad` | corpus_test.go | title, lowercased metadata keys, body; non-.md ignored; sorted by ID |
 | `TestLoadRejectsBadFiles` | corpus_test.go | missing title or bad metadata line is an error |
 | `TestLoadRejectsDuplicateIDs` | corpus_test.go | two files with one ID rejected |
