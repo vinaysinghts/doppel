@@ -114,11 +114,15 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	defer stopProf() // runs before closeLog, so "profile written" lines are logged
+	runStart := time.Now()
+	var ph phases
 	nw := pool.Size(*workers)
 	chunking := fmt.Sprintf("fastcdc %d/%d/%d KiB", *minK, *avgK, *maxK)
 	logger.Info("ingest started", "store", *dir, "root", root, "workers", nw, "chunking", chunking, "full", *full)
 
+	t := time.Now()
 	s, err := openStore(*dir, logger, stdout)
+	ph.open = time.Since(t)
 	if err != nil {
 		logger.Error("open failed", "err", err)
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
@@ -132,6 +136,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		logger.Warn("could not list snapshots; reading every file", "err", err)
 		havePrev = false
 	}
+	t = time.Now()
 	if havePrev && !*full {
 		t0 := time.Now()
 		mr, err := snapshot.OpenManifest(s, prevSnap)
@@ -150,6 +155,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	ph.prev = time.Since(t)
 	walkStart := time.Now()
 	walk, err := scan.Walk(root, scan.Options{MinSize: 0}) // empty files are part of a backup too
 	if err != nil {
@@ -190,6 +196,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		jobs = append(jobs, job{idx: slot, rel: rel, file: f})
 	}
 	prev = nil // free it: unchanged entries were copied out
+	ph.walk = time.Since(walkStart)
 	logger.Info("walk done", "files", len(walk.Files), "bytes", totalBytes, "unchanged_skipped", skipped,
 		"to_read", len(jobs), "hardlinks_not_stored", len(walk.Hardlinks), "walk_errors", len(walk.Errors),
 		"took", time.Since(walkStart).Round(time.Millisecond))
@@ -282,12 +289,14 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	runErr := pool.Run(ctx, jobs, nw, newWorker, collect)
 	elapsed := time.Since(start)
+	ph.read = elapsed
 	close(stopProgress)
 	<-progressDone
 
 	// Commit point: data is durable, now the manifest, then the snapshot file.
 	var snap snapshot.Snapshot
 	var snapErr error
+	t = time.Now()
 	if ctx.Err() == nil && runErr == nil {
 		t0 := time.Now()
 		id := make([]byte, 2)
@@ -320,8 +329,12 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	ph.snapshot = time.Since(t)
 	st := s.Stats()
+	t = time.Now()
 	closeErr := s.Close() // writes the checkpoint
+	ph.close = time.Since(t)
+	wall := time.Since(runStart)
 
 	fmt.Fprintf(stdout, "\n%d files, %s under %s\n", len(walk.Files), units.Bytes(totalBytes), root)
 	fmt.Fprintf(stdout, "unchanged since last snapshot, not opened: %d files, %s\n", skipped, units.Bytes(skippedBytes))
@@ -344,12 +357,16 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "snapshot: %s (%d files, manifest %s in %d chunks)\n",
 			snap.ID, snap.Files, units.Bytes(snap.ManifestBytes), len(snap.Manifest))
 	}
+	ph.print(stdout, wall)
 	printStages(stdout, total.t, elapsed, nw, files)
 
 	logger.Info("ingest finished", append([]any{"files", len(walk.Files), "read", files, "skipped", skipped,
 		"bytes_read", total.bytes, "new_bytes", total.newBytes, "new_chunks", total.newChunks,
 		"orphans", st.Orphans, "fsyncs", st.Log.Syncs, "snapshot", snap.ID, "errors", len(errs),
-		"took", elapsed.Round(time.Millisecond)}, runtimeAttrs()...)...)
+		"took", wall.Round(time.Millisecond), "open_store", ph.open.Round(time.Millisecond),
+		"load_previous", ph.prev.Round(time.Millisecond), "walk", ph.walk.Round(time.Millisecond),
+		"read_files", ph.read.Round(time.Millisecond), "write_snapshot", ph.snapshot.Round(time.Millisecond),
+		"checkpoint", ph.close.Round(time.Millisecond)}, runtimeAttrs()...)...)
 	switch {
 	case ctx.Err() != nil:
 		fmt.Fprintln(stderr, "doppel: interrupted; no snapshot saved. Stored chunks are durable: re-run to finish.")
@@ -361,6 +378,19 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// phases is the whole run's wall time, step by step. The stage table only
+// covers reading files; on an incremental run the other steps are the run.
+type phases struct {
+	open, prev, walk, read, snapshot, close time.Duration
+}
+
+func (p phases) print(w io.Writer, total time.Duration) {
+	fmt.Fprintf(w, "\ntotal %s: open store %s, load previous snapshot %s, walk %s, read files %s, write snapshot %s, checkpoint %s\n",
+		total.Round(time.Millisecond), p.open.Round(time.Millisecond), p.prev.Round(time.Millisecond),
+		p.walk.Round(time.Millisecond), p.read.Round(time.Millisecond), p.snapshot.Round(time.Millisecond),
+		p.close.Round(time.Millisecond))
 }
 
 // jobsByIdx finds the job for a slot. jobs are in slot order, so binary search.

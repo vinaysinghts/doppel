@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -120,6 +121,7 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	var todo []manifest.Entry
+	tops := map[string]bool{} // top-level names, to suggest when -only matches nothing
 	for {
 		e, err := mr.Next()
 		if errors.Is(err, io.EOF) {
@@ -137,6 +139,23 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if strings.HasPrefix(e.Path, *only) {
 			todo = append(todo, e)
 		}
+		if len(tops) < 1000 {
+			top, _, _ := strings.Cut(e.Path, "/")
+			tops[top] = true
+		}
+	}
+	if len(todo) == 0 && *only != "" {
+		names := make([]string, 0, len(tops))
+		for n := range tops {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		if len(names) > 20 {
+			names = append(names[:20], "…")
+		}
+		fmt.Fprintf(stderr, "doppel: no file in snapshot %s starts with %q.\n-only is a path inside %s; top-level names there: %s\n",
+			snap.ID, *only, snap.Root, strings.Join(names, ", "))
+		return 1
 	}
 	logger.Info("restore started", "snapshot", snap.ID, "root", snap.Root, "files", len(todo), "to", *to)
 

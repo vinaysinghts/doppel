@@ -64,6 +64,29 @@ Restore of 10,703 files: 395 ms, `diff -r` identical.
 On ~/Documents this should turn the 5-minute re-run into roughly the walk
 time. To be measured on the Mac.
 
+## Results: ~/Documents on the Mac (22 Dec 2026)
+
+| Run | Files | Opened | Read time | New chunks | Manifest |
+| --- | ---: | ---: | ---: | ---: | --- |
+| First with snapshots (old store, no snapshot yet) | 966,832 | 966,832 | 5m17.7s | 10,389 (all manifest) | 196.0 MiB, 10,428 chunks |
+| Unchanged | 966,832 | **0** | **0 s** | **0** | same 10,428 chunks, all deduped |
+
+- 966,832 files now vs 947,527 before: the 19,305 empty files are part of a
+  backup.
+- The manifest costs ~213 bytes per file (path, metadata, ~2.6 fingerprints).
+- The re-run's report said `took=0s`, which only covered reading files: the
+  real cost moved to the walk and loading the 196 MiB previous manifest,
+  and the report didn't show them. Fixed: the report and the finish log now
+  give total wall time split into open store, load previous snapshot, walk,
+  read files, write snapshot, checkpoint.
+- Live heap peaked at 1.13 GiB on the first run (entry list + walk + index):
+  the streaming merge in Known limits is now worth doing.
+- `restore -only SOMEFOLDER/` matched nothing (a placeholder) and reported
+  "restored 0 of 0" as success. Fixed: no match is an error that lists the
+  top-level names in the snapshot.
+- Read-only commands (restore, verify, stats) rewrote the checkpoint on exit
+  (286 ms). Fixed: Close checkpoints only when the store changed.
+
 ## Known limits
 - Symlinks, empty directories, owners, xattrs and ACLs are not recorded yet.
 - Extra hardlink paths are not recorded (the walk keeps one path per inode);

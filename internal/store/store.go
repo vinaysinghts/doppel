@@ -64,6 +64,10 @@ type Store struct {
 	idx    *index.Index
 	logger *slog.Logger
 
+	// needCkpt is true when the checkpoint on disk doesn't cover the log:
+	// none was loaded, or records had to be replayed after it.
+	needCkpt bool
+
 	// barrier: batches hold it shared from first Add to Commit; Checkpoint
 	// takes it exclusively, so no record is ever before the checkpoint's
 	// position yet missing from its entries.
@@ -137,6 +141,7 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	}
 	rep.Entries = s.idx.Len()
 	rep.Took = time.Since(start)
+	s.needCkpt = rep.Checkpoint != "loaded" || rep.Replayed > 0
 	logger.Info("index ready", "checkpoint", rep.Checkpoint, "from_checkpoint", rep.FromCkpt,
 		"replayed", rep.Replayed, "entries", rep.Entries, "took", rep.Took)
 	return s, rep, nil
@@ -289,9 +294,14 @@ func (s *Store) Stats() Stats {
 	return Stats{Entries: s.idx.Len(), Log: s.log.Stats(), Orphans: s.orphans.Load()}
 }
 
-// Close writes a checkpoint (so the next Open is fast) and closes the log.
+// Close writes a checkpoint if the store changed since it was opened (so the
+// next Open is fast), and closes the log. A read-only session (restore,
+// verify, stats) writes nothing.
 func (s *Store) Close() error {
-	_, err := s.Checkpoint()
+	var err error
+	if s.needCkpt || s.log.Stats().Appends > 0 {
+		_, err = s.Checkpoint()
+	}
 	if cerr := s.log.Close(); err == nil {
 		err = cerr
 	}

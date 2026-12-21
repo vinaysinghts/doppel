@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/vinaysinghts/doppel/internal/index"
 	"github.com/vinaysinghts/doppel/internal/segment"
@@ -230,4 +231,30 @@ func indexWith(fp segment.Fingerprint, loc segment.Location) *index.Index {
 	ix := index.New(1)
 	ix.Add(fp, loc)
 	return ix
+}
+
+// A session that changes nothing must not rewrite the checkpoint.
+func TestReadOnlySessionWritesNoCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := mustOpen(t, dir)
+	putN(t, s, 0, 10)
+	s.Close()
+	path := filepath.Join(dir, ckptName)
+	before, _ := os.Stat(path)
+	time.Sleep(20 * time.Millisecond)
+
+	s, _ = mustOpen(t, dir)
+	checkAll(t, s, 10) // reads only
+	s.Close()
+	after, _ := os.Stat(path)
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Fatal("read-only session rewrote the checkpoint")
+	}
+
+	s, _ = mustOpen(t, dir)
+	putN(t, s, 10, 11)
+	s.Close()
+	if c, _ := os.Stat(path); c.ModTime().Equal(before.ModTime()) {
+		t.Fatal("checkpoint not rewritten after a write")
+	}
 }

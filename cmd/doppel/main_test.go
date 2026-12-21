@@ -65,7 +65,7 @@ func TestIngestJSONLogsTraceTheRun(t *testing.T) {
 	if seen["file"] != 3 || seen["checkpoint written"] != 1 {
 		t.Errorf("want 3 file events and 1 checkpoint, saw %v", seen)
 	}
-	for _, want := range []string{"read: 3 files", "snapshot: ", "where the time went", "fsync wait", "read + chunk"} {
+	for _, want := range []string{"read: 3 files", "snapshot: ", "total ", "load previous snapshot", "where the time went", "fsync wait", "read + chunk"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("report lacks %q:\n%s", want, out.String())
 		}

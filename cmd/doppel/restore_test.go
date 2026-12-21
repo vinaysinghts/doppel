@@ -222,3 +222,14 @@ func TestRestoreRejectsPathTraversal(t *testing.T) {
 func defaultParamsForTest() chunk.Params {
 	return chunk.Params{Min: 4 << 10, Avg: 16 << 10, Max: 128 << 10}
 }
+
+func TestRestoreOnlyNoMatchExplains(t *testing.T) {
+	tree, st := makeTree(t), filepath.Join(t.TempDir(), "store")
+	ingestQuiet(t, st, tree)
+	var o, e bytes.Buffer
+	code := run(context.Background(), []string{"restore", "-store", st, "-only", "SOMEFOLDER/",
+		"-to", t.TempDir(), "-log-level", "error"}, &o, &e)
+	if code != 1 || !strings.Contains(e.String(), "top-level names there: dir, empty.txt") {
+		t.Fatalf("exit %d, stderr:\n%s", code, e.String())
+	}
+}
