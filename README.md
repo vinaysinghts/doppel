@@ -18,6 +18,10 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
   segments, CRC32C-framed records, group commit, crash recovery
   ([ADR 0009](docs/decisions/0009-segment-log-and-durability.md)).
   `cmd/segbench` measures durable writes per second.
+- `internal/store` dedupes on write: chunks go to the segment log, an
+  in-memory index (checkpointed, rebuildable from the log) finds duplicates
+  ([ADR 0010](docs/decisions/0010-index-checkpoint-and-store.md)).
+  `cmd/doppel ingest` stores a folder; `stats` and `verify` inspect the store.
 - `cmd/triage` searches past incidents and runbooks, and measures search
   quality on an eval set: the retrieval half of the AI failure-triage
   assistant ([ADR 0008](docs/decisions/0008-triage-assistant-retrieval.md)).
@@ -40,6 +44,8 @@ go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 ```
 
 ```bash
+go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents   # writes real data
+go run ./cmd/doppel verify -store ~/doppel-store
 go run ./cmd/segbench -dir ~/doppel-bench   # 1/4/16/64 writers, every Put fsynced
 go run ./cmd/triage search "backup failing no space left"
 go run ./cmd/triage eval -v        # recall@1/3/5 and MRR on testdata/triage

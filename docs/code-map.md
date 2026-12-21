@@ -97,7 +97,7 @@ flowchart TD
 | # | Where | What happens |
 | --- | --- | --- |
 | 1 | [`main()` dupfind/main.go:28](../cmd/dupfind/main.go#L28) | `signal.NotifyContext`: Ctrl-C cancels `ctx`. |
-| 2 | [`run()` :35](../cmd/dupfind/main.go#L35) | Flags `-min-size -workers -hash -json -v`; `-hash` validated once ([:53](../cmd/dupfind/main.go#L53)). |
+| 2 | [`run()` :75](../cmd/dupfind/main.go#L75) | Flags `-min-size -workers -hash -json -v`; `-hash` validated once ([:53](../cmd/dupfind/main.go#L53)). |
 | 3 | [`scan.Walk` :60](../cmd/dupfind/main.go#L60) → [scan.go:38](../internal/scan/scan.go#L38) | Regular files only; hardlinks skipped via [`identity()` :63](../internal/scan/scan.go#L63); each file's [`State` :70](../internal/scan/scan.go#L70) recorded. |
 | 4 | [`dupes.Find` :67](../cmd/dupfind/main.go#L67) → [dupes.go:100](../internal/dupes/dupes.go#L100) | `BySize` drops unique sizes; candidates go to [`pool.Run` :139](../internal/dupes/dupes.go#L139). |
 | 5 | [pool.go:35](../internal/pool/pool.go#L35) | Producer ([:47](../internal/pool/pool.go#L47)) feeds jobs; N workers ([:62](../internal/pool/pool.go#L62)); closer ([:72](../internal/pool/pool.go#L72)); results read on the caller ([:78](../internal/pool/pool.go#L78)). |
@@ -111,7 +111,7 @@ flowchart TD
 | # | Where | What happens |
 | --- | --- | --- |
 | 1 | [`main()` chunkstat/main.go:30](../cmd/chunkstat/main.go#L30) | Same Ctrl-C handling. |
-| 2 | [`run()` :36](../cmd/chunkstat/main.go#L36) | Flags `-mode -min -avg -max -hash -workers -min-size -json -v`; [`opts.Validate()` :62](../cmd/chunkstat/main.go#L62) rejects bad mode, sizes or hash before reading. |
+| 2 | [`run()` :94](../cmd/chunkstat/main.go#L94) | Flags `-mode -min -avg -max -hash -workers -min-size -json -v`; [`opts.Validate()` :62](../cmd/chunkstat/main.go#L62) rejects bad mode, sizes or hash before reading. |
 | 3 | [`scan.Walk` :68](../cmd/chunkstat/main.go#L68) | Same walk as dupfind. |
 | 4 | [`chunkstat.Measure` :73](../cmd/chunkstat/main.go#L73) → [chunkstat.go:122](../internal/chunkstat/chunkstat.go#L122) | Every file (no size filter: partial overlaps need every file) goes to [`pool.Run` :169](../internal/chunkstat/chunkstat.go#L169). Each worker gets its own Splitter and two hashes. |
 | 5 | [`chunkFile` :181](../internal/chunkstat/chunkstat.go#L181) | [`OpenStable` :183](../internal/chunkstat/chunkstat.go#L183), then [`Split` :191](../internal/chunkstat/chunkstat.go#L191). |
@@ -154,8 +154,27 @@ flowchart TD
 | 7 | [`Read` :393](../internal/segment/segment.go#L393) | `ReadAt` header + data at the Location, verify CRC. |
 | 8 | [`Scan` :418](../internal/segment/segment.go#L418) | Every segment, every record, in order, CRC checked: how the index will be rebuilt. |
 
-`segbench` ([`bench` :100](../cmd/segbench/main.go#L100)) runs N Puts across W
-goroutines and reads [`Stats` :460](../internal/segment/segment.go#L460) for the fsync count.
+`segbench` ([`bench` :101](../cmd/segbench/main.go#L101)) runs N Puts across W
+goroutines and reads [`Stats` :502](../internal/segment/segment.go#L502) for the fsync count.
+
+---
+
+## 3d. `doppel ingest DIR`, step by step (`internal/store`, `internal/index`)
+
+| # | Where | What happens |
+| --- | --- | --- |
+| 1 | [`ingest` :90](../cmd/doppel/main.go#L90) | Parse flags, validate FastCDC params (default 4/16/128 KiB). |
+| 2 | [`openStore` :55](../cmd/doppel/main.go#L55) → [`store.Open` :73](../internal/store/store.go#L73) | Open the segment log (torn tail cut). [`ReadCheckpoint` :174](../internal/index/index.go#L174): valid → [`FromCheckpoint` :222](../internal/index/index.go#L222) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
+| 3 | `ingest` | `scan.Walk`, then `pool.Run`: one FastCDC splitter per worker. |
+| 4 | [`ingestFile` :187](../cmd/doppel/main.go#L187) → [`NewBatch` :138](../internal/store/store.go#L138) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
+| 5 | [`Batch.Add` :145](../internal/store/store.go#L145) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `log.Append` (page cache only) and remember the entry. |
+| 6 | [`Batch.Commit` :170](../internal/store/store.go#L170) | One `log.Sync` for the whole file (data), then [`index.Add` :53](../internal/index/index.go#L53) per entry (pointers). Lost a race → orphan counted. Release the barrier. |
+| 7 | `ingestFile` | `Check` the file didn't change while read. |
+| 8 | [`Checkpoint` :222](../internal/store/store.go#L222) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :71](../internal/index/index.go#L71). Release, then [`WriteCheckpoint` :119](../internal/index/index.go#L119): `.tmp`, fsync, rename, fsync dir. |
+| 9 | `ingest` | Print files, chunks new vs dup, bytes written, % saved, fsyncs, orphans. |
+
+`doppel verify` ([`verify` :246](../cmd/doppel/main.go#L246)) scans every record, re-hashes it and checks it is indexed.
+[`Store.Get` :206](../internal/store/store.go#L206) does the same check for one chunk.
 
 ---
 
@@ -165,6 +184,7 @@ goroutines and reads [`Stats` :460](../internal/segment/segment.go#L460) for the
 | --- | --- | --- | --- |
 | `cmd/dupfind/main.go` | `main` | `main`, `run` | Find identical files; flags, signals, output |
 | `cmd/chunkstat/main.go` | `main` | `main`, `run` | Measure whole-file vs chunk dedupe |
+| `cmd/doppel/main.go` | `main` | `main`, `run`, `openStore`, `ingest`, `ingestFile`, `stats`, `verify` | Store a folder as deduplicated chunks; inspect and verify the store |
 | `cmd/segbench/main.go` | `main` | `main`, `run`, `bench`, `result` | Durable Puts/s, fsyncs, latency at 1–64 writers |
 | `cmd/triage/main.go` | `main` | `main`, `run`, `index`, `runSearch`, `runEval` | Search incidents; score search on the eval set (ADR 0008) |
 | `internal/scan/scan.go` | `scan` | `File`, `Options`, `Result`, `Walk` | Find regular files, skip hardlinks, record state |
@@ -181,6 +201,8 @@ goroutines and reads [`Stats` :460](../internal/segment/segment.go#L460) for the
 | `internal/units/units.go` | `units` | `Bytes` | Human-readable sizes |
 | `internal/segment/record.go` | `segment` | `Fingerprint`, `checksum`, `encode`, `decode` | Record framing with CRC32C (ADR 0009) |
 | `internal/segment/segment.go` | `segment` | `Location`, `Options`, `Recovery`, `Stats`, `Log`, `Open`, `recoverTail`, `startSegment`, `syncDir`, `Append`, `append`, `rotate`, `Sync`, `Put`, `syncTo`, `storeMax`, `Read`, `Scan`, `Close` | Append-only segment log, group commit, recovery |
+| `internal/index/index.go` | `index` | `Entry`, `Index`, `New`, `Get`, `Add`, `Len`, `Entries`, `Checkpoint`, `WriteCheckpoint`, `ReadCheckpoint`, `FromCheckpoint` | Fingerprint → Location map; atomic checkpoint file (ADR 0010) |
+| `internal/store/store.go` | `store` | `Options`, `OpenReport`, `Stats`, `Store`, `Fingerprint`, `Open`, `Batch`, `NewBatch`, `Add`, `Commit`, `Put`, `Get`, `Checkpoint`, `Close` | Dedupe on write: log + index, data before pointer |
 | `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
 | `internal/search/bm25.go` | `search` | `Hit`, `BM25`, `posting`, `NewBM25`, `Search`, `Tokenize` | Keyword search, the retrieval baseline |
 | `internal/evalset/evalset.go` | `evalset` | `Case`, `Load`, `Searcher`, `Result`, `Miss`, `Run` | recall@k and MRR for any search function |
@@ -210,6 +232,10 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `fileResult` | chunkstat.go | `chunkFile` | chunkstat `collect` |
 | `chunkstat.Report` | chunkstat.go | `Measure` | chunkstat output |
 | `segment.Location` | segment.go | `append` | caller of `Put` (the index, next) → `Read` |
+| `segment.Position` | segment.go | `End` | `index.Checkpoint.Covers` → `ScanFrom` |
+| `index.Checkpoint` | index.go | `Store.Checkpoint` | `WriteCheckpoint` / `ReadCheckpoint` / `store.Open` |
+| `store.Batch` | store.go | `NewBatch` (one per file) | its worker only |
+| `store.OpenReport` | store.go | `store.Open` | `doppel` output |
 | `segment.Recovery` | segment.go | `Open` | caller: log or alert on `ValidAfterCut` |
 | `segment.Log` | segment.go | `Open` | shared by all writers (safe for concurrent use) |
 | `corpus.Document` | corpus.go | `Load` | `index`, output (ID, title) |
@@ -267,6 +293,23 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestFsyncFailureIsSticky` | segment_test.go | after a failed fsync the log refuses work even when the disk "recovers" |
 | `TestRejectsOversizedRecord` | segment_test.go | data over 64 MiB rejected |
 | `TestCrashKeepsAcknowledgedRecords` | segment_test.go | child SIGKILLed mid-write, 5 rounds: every acked record reads back |
+| `TestScanFromReplaysOnlyTheTail` | segment_test.go | ScanFrom returns exactly the records after a mark; bad positions rejected |
+| `TestAddFirstWins` | index_test.go | a second Add of a fingerprint keeps the first location |
+| `TestCheckpointRoundTrip` | index_test.go | 1000 entries and the position survive save/load; no .tmp left |
+| `TestEmptyCheckpoint` | index_test.go | an empty index saves and loads |
+| `TestMissingCheckpoint` | index_test.go | no file → ErrNoCheckpoint |
+| `TestDamagedCheckpointDetected` | index_test.go | bit flips and truncations → ErrBadCheckpoint, never trusted |
+| `TestStrayTempFileIgnored` | index_test.go | a crash mid-write leaves the old checkpoint loadable |
+| `BenchmarkMemoryPerEntry` | index_test.go | RAM per index entry (~134 bytes) |
+| `TestPutDedupesAndGet` | store_test.go | same bytes twice → one record; Get returns them; absent → ErrNotFound |
+| `TestBatchDedupesWithinItself` | store_test.go | duplicates inside one batch written once |
+| `TestNotVisibleBeforeCommit` | store_test.go | data before pointer: not indexed until durable |
+| `TestReopenWithoutCheckpointRebuildsFromLog` | store_test.go | no checkpoint → full replay finds everything |
+| `TestCheckpointThenReplayOnlyTheTail` | store_test.go | 300 from checkpoint + 20 replayed after a crash |
+| `TestDamagedCheckpointFallsBackToFullRebuild` | store_test.go | bad checkpoint ignored, full replay |
+| `TestCheckpointAheadOfLogIsIgnored` | store_test.go | checkpoint claiming lost log isn't trusted |
+| `TestConcurrentBatches` | store_test.go | 16 writers, overlapping data, racing checkpoint: each chunk indexed once, appends = distinct + orphans |
+| `TestGetDetectsWrongData` | store_test.go | a pointer to the wrong record is caught by re-hashing |
 | `TestLoad` | corpus_test.go | title, lowercased metadata keys, body; non-.md ignored; sorted by ID |
 | `TestLoadRejectsBadFiles` | corpus_test.go | missing title or bad metadata line is an error |
 | `TestLoadRejectsDuplicateIDs` | corpus_test.go | two files with one ID rejected |

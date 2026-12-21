@@ -416,18 +416,53 @@ func (l *Log) Read(loc Location) (Fingerprint, []byte, error) {
 // how the index is rebuilt from the data. It sees records appended before the
 // call; ones appended during it may or may not be included.
 func (l *Log) Scan(fn func(Location, Fingerprint) error) error {
+	return l.ScanFrom(Position{}, fn)
+}
+
+// Position is a point in the log: a segment and a byte offset in it. The zero
+// Position is the start of the log.
+type Position struct {
+	Segment uint32
+	Offset  int64
+}
+
+// ErrBadPosition means ScanFrom was given a position that isn't in the log.
+var ErrBadPosition = errors.New("segment: position not in log")
+
+// End returns the position just after the last record appended. Records
+// before it were appended; whether they are durable depends on the caller
+// (Put returns only after fsync).
+func (l *Log) End() Position {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return Position{Segment: l.activeID, Offset: l.size}
+}
+
+// ScanFrom is Scan starting at from, which must be a record boundary such as
+// one returned by End. Replaying only the tail after a checkpoint is what
+// makes reopening a large store fast.
+func (l *Log) ScanFrom(from Position, fn func(Location, Fingerprint) error) error {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
 		return ErrClosed
 	}
-	ids := append([]uint32(nil), l.order...)
-	files := make([]*os.File, len(ids))
-	for i, id := range ids {
-		files[i] = l.files[id]
+	var ids []uint32
+	var files []*os.File
+	found := from.Segment == 0
+	for _, id := range l.order {
+		if id < from.Segment {
+			continue
+		}
+		found = found || id == from.Segment
+		ids = append(ids, id)
+		files = append(files, l.files[id])
 	}
 	activeSize := l.size
 	l.mu.Unlock()
+	if !found {
+		return fmt.Errorf("%w: segment %d", ErrBadPosition, from.Segment)
+	}
 
 	for i, id := range ids {
 		size := activeSize
@@ -438,16 +473,23 @@ func (l *Log) Scan(fn func(Location, Fingerprint) error) error {
 			}
 			size = st.Size()
 		}
-		b := make([]byte, size)
-		if _, err := files[i].ReadAt(b, 0); err != nil {
+		start := int64(0)
+		if id == from.Segment {
+			start = from.Offset
+		}
+		if start < 0 || start > size {
+			return fmt.Errorf("%w: %s offset %d, segment has %d bytes", ErrBadPosition, segName(id), start, size)
+		}
+		b := make([]byte, size-start)
+		if _, err := files[i].ReadAt(b, start); err != nil {
 			return err
 		}
 		for off := 0; off < len(b); {
 			fp, data, n, err := decode(b[off:])
 			if err != nil {
-				return fmt.Errorf("%w: %s offset %d", ErrCorrupt, segName(id), off)
+				return fmt.Errorf("%w: %s offset %d", ErrCorrupt, segName(id), start+int64(off))
 			}
-			if err := fn(Location{Segment: id, Offset: int64(off), Length: uint32(len(data))}, fp); err != nil {
+			if err := fn(Location{Segment: id, Offset: start + int64(off), Length: uint32(len(data))}, fp); err != nil {
 				return err
 			}
 			off += n

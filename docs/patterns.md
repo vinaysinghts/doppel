@@ -8,6 +8,7 @@ changes a pattern.
 | --- | --- |
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
 | 3 | Append-only log, segmented log, checksummed framing, group commit (leader/follower), write-then-ack, data before pointer, fail-stop on fsync error, point-in-time recovery, crash-injection test, exhaustive truncation test |
+| 3 | Rebuildable cache (log as source of truth), checkpoint + replay, atomic file replace, checkpoint barrier, batching (one fsync per file), first-writer-wins with orphans, end-to-end verification |
 | AI-1 | Eval-driven development, baseline first, inverted index, test-data integrity test |
 | 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
@@ -70,6 +71,17 @@ changes a pattern.
 ---
 
 ## Concurrency patterns
+
+### First writer wins (orphans instead of locks)
+- **Where:** `Batch.Commit` → `index.Add` returns false if another batch got
+  there first; that record is an orphan, counted, left for GC.
+- **Why:** locking every in-flight chunk costs on every write; duplicates
+  racing are rare (0.55% of records on the Go source tree).
+
+### Batching durability (one fsync per file)
+- **Where:** `store.Batch`: Add appends, Commit fsyncs once, then indexes.
+- **Why:** 3 ms per fsync on the Mac. Per chunk, a 107 MiB tree would need
+  ~14,000 fsyncs; per file it needed 9,652, and 0 on a re-run.
 
 ### Group commit (leader/follower)
 - **Where:** `segment.Log.syncTo`: callers queue on `syncMu`; the leader
@@ -220,6 +232,36 @@ changes a pattern.
   returns it.
 - **Why:** after a failed fsync, a retry can falsely succeed (fsyncgate).
   Stop and recover from what's actually on disk.
+
+### Log as source of truth, index as rebuildable cache
+- **Where:** `internal/store`: every record carries its fingerprint, so
+  `index` can always be rebuilt with `segment.Scan`
+  ([ADR 0010](decisions/0010-index-checkpoint-and-store.md)).
+- **Why:** a lost or damaged index costs time, never data. Same split as a
+  database's WAL and its tables, or Kafka and its consumers' state.
+
+### Checkpoint + replay
+- **Where:** `index.WriteCheckpoint` saves entries plus the log position they
+  cover; `store.Open` loads it and replays only `ScanFrom(covers)`.
+- **Why:** restart time grows with the tail since the last checkpoint, not
+  with the whole log.
+
+### Atomic file replace (write temp, fsync, rename, fsync dir)
+- **Where:** `index.WriteCheckpoint`.
+- **Why:** readers see the old file or the complete new one, never half.
+  Each step is needed: skip the first fsync and the rename can point at
+  empty blocks; skip the directory fsync and the rename can vanish.
+
+### Checkpoint barrier
+- **Where:** `Store.barrier`: batches hold it shared, `Checkpoint` exclusive.
+- **Why:** without it a record before the checkpoint's position but indexed
+  after the snapshot would be in neither: silently missing from the index.
+
+### End-to-end verification
+- **Where:** `Store.Get` re-hashes the data and compares to the fingerprint;
+  `doppel verify` does it for every record.
+- **Why:** the CRC proves the record wasn't damaged; the hash proves the index
+  pointed at the right record. Different failures, both checked.
 
 ### Point-in-time recovery
 - **Where:** `Log.recoverTail`: keep records up to the first bad one;

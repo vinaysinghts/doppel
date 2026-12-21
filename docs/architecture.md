@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 3 | Storage engine step 2: in-memory index with checkpoint + log replay (`internal/index`), `internal/store` dedupes on write, `cmd/doppel` ingest / stats / verify (ADR 0010) |
 | 3 | Storage engine step 1: append-only segment log (`internal/segment`) with CRC32C records, group commit, torn-tail recovery; `segbench` measures durable writes (ADR 0009) |
 | AI-1 | Triage assistant retrieval: `internal/corpus`, BM25 in `internal/search`, `internal/evalset`, `cmd/triage` (ADR 0008) |
 | 2 | FastCDC chunking (`internal/chunk`), `chunkstat` measures whole-file vs chunk dedupe; worker pool extracted to generic `pool.Run`; change checks shared via `scan.OpenStable` (ADR 0007) |
@@ -26,7 +27,7 @@ Built parts are solid; planned parts are dashed and grey.
 flowchart LR
     cli["dupfind CLI<br/>parallel hashing (weeks 1-2)"]
     chunk["Chunking engine<br/>FastCDC + chunkstat (week 2)"]
-    store["Storage engine<br/>segment log built;<br/>B+tree index next (weeks 3-4)"]
+    store["Storage engine<br/>segment log + index built;<br/>manifests, B+tree next"]
     api["S3-style REST API<br/>(weeks 5-6)"]
     kafka["Kafka<br/>async GC"]
     redis["Redis<br/>metadata cache"]
@@ -72,6 +73,17 @@ flowchart TD
     search["internal/search<br/>BM25"]
     evalset["internal/evalset"]
 
+    doppelcmd["cmd/doppel<br/>ingest, stats, verify"]
+    storepkg["internal/store<br/>dedupe on write"]
+    indexpkg["internal/index<br/>map + checkpoint"]
+    doppelcmd --> storepkg
+    doppelcmd --> chunk
+    doppelcmd --> pool
+    doppelcmd --> scan
+    doppelcmd --> units
+    storepkg --> segment
+    storepkg --> indexpkg
+    indexpkg --> segment
     segbench --> segment
     triage --> corpus
     triage --> search
@@ -342,6 +354,39 @@ flowchart TD
 | fsync fails (EIO) | log poisoned until reopen (fsyncgate) |
 | Bit rot in an old record | CRC check on every Read and Scan → ErrCorrupt |
 | Crash between data and index | orphan chunk, later GC; never a dangling pointer |
+
+---
+
+## 11. Index and store: dedupe on write (week 3)
+
+[ADR 0010](decisions/0010-index-checkpoint-and-store.md). The log is the
+truth; the index is a cache of it that can always be rebuilt.
+
+```mermaid
+flowchart LR
+    file["one file"] --> cdc["FastCDC<br/>4/16/128 KiB"]
+    cdc --> add["Batch.Add<br/>SHA-256"]
+    add --> q{"in index or<br/>in this batch?"}
+    q -- yes --> dup["count as dup,<br/>write nothing"]
+    q -- no --> app["log.Append<br/>(page cache)"]
+    app --> commit["Batch.Commit:<br/>1 fsync per file"]
+    commit --> idx["index.Add<br/>first copy wins;<br/>loser = orphan"]
+```
+
+```mermaid
+flowchart TD
+    open["store.Open"] --> logrec["segment.Open<br/>(torn tail cut)"]
+    logrec --> ck{"index.ckpt<br/>valid?"}
+    ck -- yes --> load["load entries"] --> tail["ScanFrom(covers):<br/>replay only newer records"]
+    ck -- "missing or damaged" --> full["Scan from the start"]
+    tail -- "position not in log" --> full
+    tail --> ready["ready"]
+    full --> ready
+```
+
+Checkpoint write: `.tmp` → fsync → rename → fsync dir. Barrier: batches hold
+it shared; Checkpoint takes it exclusively to read the log end and copy
+entries, so no record falls between the checkpoint and the replay.
 
 ---
 

@@ -441,3 +441,33 @@ func crashChild(dir string) {
 	}
 	select {} // until killed
 }
+
+func TestScanFromReplaysOnlyTheTail(t *testing.T) {
+	dir := t.TempDir()
+	l, _ := mustOpen(t, dir, Options{MaxSegmentBytes: 8 << 10})
+	defer l.Close()
+	for i := 0; i < 20; i++ {
+		l.Put(fpOf(payload(i)), payload(i))
+	}
+	mid := l.End()
+	var want []Location
+	for i := 20; i < 45; i++ {
+		loc, _ := l.Put(fpOf(payload(i)), payload(i))
+		want = append(want, loc)
+	}
+	var got []Location
+	if err := l.ScanFrom(mid, func(loc Location, _ Fingerprint) error { got = append(got, loc); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[len(got)-1] != want[len(want)-1] {
+		t.Fatalf("ScanFrom returned %d records, want the %d after the mark", len(got), len(want))
+	}
+	if err := l.ScanFrom(l.End(), func(Location, Fingerprint) error { t.Fatal("record past the end"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []Position{{Segment: 999}, {Segment: mid.Segment, Offset: 1 << 40}} {
+		if err := l.ScanFrom(bad, func(Location, Fingerprint) error { return nil }); !errors.Is(err, ErrBadPosition) {
+			t.Fatalf("ScanFrom(%+v) = %v, want ErrBadPosition", bad, err)
+		}
+	}
+}
