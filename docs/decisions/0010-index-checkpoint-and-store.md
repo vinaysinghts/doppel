@@ -72,6 +72,30 @@ lock on every chunk. At 0.5% extra writes (below) it isn't worth it yet.
 - **kill -9 mid-ingest:** reopen found no checkpoint, replayed 15,699
   records in 287 ms, and `doppel verify` found 0 bad records, 0 unindexed.
 
+## Results: ~/Documents on the 18-CPU Mac (21 Dec 2026)
+
+| Run | Files | Read | New data | fsyncs | Orphans | Time | Speed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 (Ctrl-C) | 242,173 | 8.7 GiB | 8.1 GiB | 44,279 | 3,535 | 2m33s | 61 MB/s |
+| 2 (full) | 947,527 | 31.3 GiB | 13.0 GiB | 72,399 | 30,992 | 6m07s | 91 MB/s |
+
+- **Ctrl-C then re-run = resume, for free.** Run 2 re-read run 1's files and
+  wrote nothing for them: ingest is idempotent, so no progress file is needed.
+- **Real saving for Documents ≈ 33%**: 21.1 GiB stored for 31.3 GiB read.
+  Run 2's "58.4%" counts run 1's data as duplicates.
+- **Orphans: 3.1% of new chunks in run 2**, against 0.55% on the Go tree.
+  Many small identical files sit next to each other in walk order, and a
+  batch holds its pending chunks for the whole file plus its fsync, so 18
+  workers collide often. The estimate behind decision 6 was wrong for this
+  data: an in-flight table (second writer waits for the first) is now worth
+  revisiting.
+- One fsync per 5.5 files (run 1) and per 13 files (run 2): group commit
+  across workers, and files with only duplicate chunks need no fsync.
+- Index: 620,926 entries loaded from the checkpoint in 127 ms, 108 bytes each.
+  At the end, 1.59 M entries ≈ 165 MiB of RAM.
+- macOS `top` showed the process cycling through stuck → sleeping → running:
+  "stuck" is uninterruptible wait, mostly inside F_FULLFSYNC.
+
 ## Known limits
 - Whole index in RAM (see the numbers above).
 - Checkpoint rewrites every entry each time (fine at millions, not billions).
