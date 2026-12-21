@@ -11,6 +11,7 @@ changes a pattern.
 | 3 | Rebuildable cache (log as source of truth), checkpoint + replay, atomic file replace, checkpoint barrier, batching (one fsync per file), first-writer-wins with orphans, end-to-end verification |
 | 3 | Structured logging, correlation ID (run_id), injected logger, stdout/stderr split, time accounting per stage (with idle), cheap-when-off logging |
 | 3 | Profiling behind flags (CPU, heap, block, mutex, trace, live pprof), profile paths logged with run_id, runtime health in progress logs |
+| 3 | Content-addressed metadata (manifest stored as chunks), commit-point file, incremental scan by metadata, untrusted-input restore (IsLocal, verify, temp + rename) |
 | AI-1 | Eval-driven development, baseline first, inverted index, test-data integrity test |
 | 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
@@ -264,6 +265,29 @@ changes a pattern.
   `doppel verify` does it for every record.
 - **Why:** the CRC proves the record wasn't damaged; the hash proves the index
   pointed at the right record. Different failures, both checked.
+
+### Content-addressed metadata
+- **Where:** `snapshot.WriteManifest`: the sorted manifest stream is chunked
+  and stored like file data ([ADR 0013](decisions/0013-manifests-snapshots-incremental.md)).
+- **Why:** an unchanged folder produces the same manifest bytes, so its
+  second snapshot costs 0 new chunks. Same idea as git trees.
+
+### Commit-point file
+- **Where:** `snapshot.Save`, written last.
+- **Why:** a backup exists exactly when its snapshot file does. Everything
+  before it is safe to crash in; nothing after it can be half-done.
+
+### Incremental scan by metadata
+- **Where:** `unchanged` in `cmd/doppel/ingest.go`.
+- **Why:** comparing size, mtime, ctime and inode from the walk avoids
+  opening unchanged files: ~6 ms each on the user's Mac. ctime because mtime
+  can be set back by tools.
+
+### Restore treats the manifest as untrusted input
+- **Where:** `restore` / `restoreFile`: `filepath.IsLocal` on every path,
+  every chunk through `store.Get`, temp name + size check + rename.
+- **Why:** a damaged or hostile manifest must not write outside the target
+  (path traversal), and a half-restored file must never look complete.
 
 ### Point-in-time recovery
 - **Where:** `Log.recoverTail`: keep records up to the first bad one;

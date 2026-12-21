@@ -10,7 +10,8 @@ import (
 type File struct {
 	Path  string
 	Size  int64
-	State State // metadata at walk time; re-checked after hashing
+	Mode  fs.FileMode // permission bits, for restoring the file
+	State State       // metadata at walk time; re-checked after hashing
 }
 
 // Options controls what Walk collects.
@@ -67,7 +68,7 @@ func Walk(root string, opts Options) (Result, error) {
 			}
 			seen[id] = true
 		}
-		res.Files = append(res.Files, File{Path: path, Size: info.Size(), State: StateOf(info)})
+		res.Files = append(res.Files, File{Path: path, Size: info.Size(), Mode: info.Mode().Perm(), State: StateOf(info)})
 		return nil
 	})
 	return res, err

@@ -98,7 +98,7 @@ flowchart TD
 | --- | --- | --- |
 | 1 | [`main()` dupfind/main.go:28](../cmd/dupfind/main.go#L28) | `signal.NotifyContext`: Ctrl-C cancels `ctx`. |
 | 2 | [`run()` :75](../cmd/dupfind/main.go#L75) | Flags `-min-size -workers -hash -json -v`; `-hash` validated once ([:53](../cmd/dupfind/main.go#L53)). |
-| 3 | [`scan.Walk` :60](../cmd/dupfind/main.go#L60) → [scan.go:38](../internal/scan/scan.go#L38) | Regular files only; hardlinks skipped via [`identity()` :63](../internal/scan/scan.go#L63); each file's [`State` :70](../internal/scan/scan.go#L70) recorded. |
+| 3 | [`scan.Walk` :60](../cmd/dupfind/main.go#L60) → [scan.go:39](../internal/scan/scan.go#L39) | Regular files only; hardlinks skipped via [`identity()` :64](../internal/scan/scan.go#L64); each file's [`State` :71](../internal/scan/scan.go#L71) recorded. |
 | 4 | [`dupes.Find` :67](../cmd/dupfind/main.go#L67) → [dupes.go:100](../internal/dupes/dupes.go#L100) | `BySize` drops unique sizes; candidates go to [`pool.Run` :139](../internal/dupes/dupes.go#L139). |
 | 5 | [pool.go:35](../internal/pool/pool.go#L35) | Producer ([:47](../internal/pool/pool.go#L47)) feeds jobs; N workers ([:62](../internal/pool/pool.go#L62)); closer ([:72](../internal/pool/pool.go#L72)); results read on the caller ([:78](../internal/pool/pool.go#L78)). |
 | 6 | [`Hasher.File` hashing.go:88](../internal/hashing/hashing.go#L88) | `OpenStable` (changed since walk?), read 1 MiB at a time into the reused buffer, `Check` ([:117](../internal/hashing/hashing.go#L117)) (changed while reading?). |
@@ -163,21 +163,21 @@ goroutines and reads [`Stats` :502](../internal/segment/segment.go#L502) for the
 
 | # | Where | What happens |
 | --- | --- | --- |
-| 1 | [`ingest` :184](../cmd/doppel/main.go#L184) | Parse flags, validate FastCDC params (default 4/16/128 KiB). |
-| 2 | [`openStore` :109](../cmd/doppel/main.go#L109) → [`store.Open` :80](../internal/store/store.go#L80) | Open the segment log (torn tail cut). [`ReadCheckpoint` :174](../internal/index/index.go#L174): valid → [`FromCheckpoint` :222](../internal/index/index.go#L222) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
+| 1 | [`ingest` :75](../cmd/doppel/ingest.go#L75) | Parse flags, validate FastCDC params (default 4/16/128 KiB). |
+| 2 | [`openStore` :113](../cmd/doppel/main.go#L113) → [`store.Open` :80](../internal/store/store.go#L80) | Open the segment log (torn tail cut). [`ReadCheckpoint` :174](../internal/index/index.go#L174): valid → [`FromCheckpoint` :222](../internal/index/index.go#L222) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
 | 3 | `ingest` | `scan.Walk`, then `pool.Run`: one FastCDC splitter per worker. |
-| 4 | [`ingestFile` :382](../cmd/doppel/main.go#L382) → [`NewBatch` :161](../internal/store/store.go#L161) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
+| 4 | [`ingestFile` :395](../cmd/doppel/ingest.go#L395) → [`NewBatch` :161](../internal/store/store.go#L161) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
 | 5 | [`Batch.Add` :168](../internal/store/store.go#L168) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `log.Append` (page cache only) and remember the entry. |
 | 6 | [`Batch.Commit` :197](../internal/store/store.go#L197) | One `log.Sync` for the whole file (data), then [`index.Add` :53](../internal/index/index.go#L53) per entry (pointers). Lost a race → orphan counted. Release the barrier. |
 | 7 | `ingestFile` | `Check` the file didn't change while read. |
 | 8 | [`Checkpoint` :257](../internal/store/store.go#L257) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :71](../internal/index/index.go#L71). Release, then [`WriteCheckpoint` :119](../internal/index/index.go#L119): `.tmp`, fsync, rename, fsync dir. |
 | 9 | `ingest` | Print files, chunks new vs dup, bytes written, % saved, fsyncs, orphans. |
-| 10 | [`printStages`](../cmd/doppel/main.go) | Where worker time went: open, read + chunk, hash, index, append, fsync wait, check, idle (ADR 0011). |
+| 10 | [`printStages`](../cmd/doppel/ingest.go) | Where worker time went: open, read + chunk, hash, index, append, fsync wait, check, idle (ADR 0011). |
 
 Logging: [`newLogger`](../cmd/doppel/main.go) builds a `slog` logger (text or JSON, `run_id` on every line);
 the store gets it through `store.Options.Logger`. A ticker goroutine logs progress from atomic counters the collector updates.
 
-`doppel verify` ([`verify` :456](../cmd/doppel/main.go#L456)) scans every record, re-hashes it and checks it is indexed.
+`doppel verify` ([`verify` :225](../cmd/doppel/main.go#L225)) scans every record, re-hashes it and checks it is indexed.
 [`Store.Get` :241](../internal/store/store.go#L241) does the same check for one chunk.
 
 ---
@@ -188,7 +188,9 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | --- | --- | --- | --- |
 | `cmd/dupfind/main.go` | `main` | `main`, `run` | Find identical files; flags, signals, output |
 | `cmd/chunkstat/main.go` | `main` | `main`, `run` | Measure whole-file vs chunk dedupe |
-| `cmd/doppel/main.go` | `main` | `main`, `run`, `logFlags`, `addLogFlags`, `newLogger`, `openStore`, `stages`, `ingest`, `printStages`, `ingestFile`, `stats`, `verify` | Store a folder as deduplicated chunks; inspect and verify the store |
+| `cmd/doppel/main.go` | `main` | `main`, `run`, `logFlags`, `addLogFlags`, `newLogger`, `openStore`, `stages`, `stats`, `verify` |
+| `cmd/doppel/ingest.go` | `main` | `job`, `fileResult`, `relPath`, `unchanged`, `ingest`, `jobsByIdx`, `printStages`, `ingestFile` | Incremental ingest: skip unchanged files, store the rest, write manifest + snapshot (ADR 0013) |
+| `cmd/doppel/restore.go` | `main` | `snapshots`, `pickSnapshot`, `restore`, `restoreFile` | List snapshots; restore files verified chunk by chunk | Store a folder as deduplicated chunks; inspect and verify the store |
 | `cmd/doppel/prof.go` | `main` | `profFlags`, `addProfFlags`, `start`, `writeProfile`, `runtimeAttrs` | Profilers behind flags, live pprof server, runtime health numbers (ADR 0012) |
 | `cmd/segbench/main.go` | `main` | `main`, `run`, `bench`, `result` | Durable Puts/s, fsyncs, latency at 1–64 writers |
 | `cmd/triage/main.go` | `main` | `main`, `run`, `index`, `runSearch`, `runEval` | Search incidents; score search on the eval set (ADR 0008) |
@@ -208,6 +210,8 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `internal/segment/segment.go` | `segment` | `Location`, `Options`, `Recovery`, `Stats`, `Log`, `Open`, `recoverTail`, `startSegment`, `syncDir`, `Append`, `append`, `rotate`, `Sync`, `Put`, `syncTo`, `storeMax`, `Read`, `Scan`, `Close` | Append-only segment log, group commit, recovery |
 | `internal/index/index.go` | `index` | `Entry`, `Index`, `New`, `Get`, `Add`, `Len`, `Entries`, `Checkpoint`, `WriteCheckpoint`, `ReadCheckpoint`, `FromCheckpoint` | Fingerprint → Location map; atomic checkpoint file (ADR 0010) |
 | `internal/store/store.go` | `store` | `Options`, `OpenReport`, `Stats`, `Store`, `Fingerprint`, `Open`, `Batch`, `NewBatch`, `Add`, `Commit`, `Put`, `Get`, `Checkpoint`, `Close` | Dedupe on write: log + index, data before pointer |
+| `internal/manifest/manifest.go` | `manifest` | `Entry`, `Writer`, `NewWriter`, `Add`, `Close`, `Reader`, `NewReader`, `Next`, `ReadAll` | Sorted binary file list: path, metadata, chunk fingerprints |
+| `internal/snapshot/snapshot.go` | `snapshot` | `Snapshot`, `NewID`, `WriteManifest`, `OpenManifest`, `chunkReader`, `Save`, `List`, `Load`, `Latest` | Manifest in and out of the store; snapshot JSON as commit point |
 | `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
 | `internal/search/bm25.go` | `search` | `Hit`, `BM25`, `posting`, `NewBM25`, `Search`, `Tokenize` | Keyword search, the retrieval baseline |
 | `internal/evalset/evalset.go` | `evalset` | `Case`, `Load`, `Searcher`, `Result`, `Miss`, `Run` | recall@k and MRR for any search function |
@@ -320,6 +324,20 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestReingestAndVerify` | cmd/doppel main_test.go | second ingest writes nothing; verify passes |
 | `TestIngestWritesProfiles` | cmd/doppel main_test.go | each profile flag writes a non-empty file and logs its path; finish log has runtime numbers |
 | `TestLiveProfileServer` | cmd/doppel main_test.go | -pprof-addr starts the server and logs its URL |
+| `TestStateFieldsRoundTrip` | scan_test.go | a State survives Fields → StateFromFields; Walk records the mode |
+| `TestRoundTrip` | manifest_test.go | 50 entries survive encode/decode |
+| `TestEmptyManifest` | manifest_test.go | a manifest with no files works |
+| `TestDeterministic` | manifest_test.go | same entries → same bytes (what makes manifests dedupe) |
+| `TestWriterRejectsUnsortedOrEmpty` | manifest_test.go | unsorted, duplicate or empty paths refused |
+| `TestTruncationDetected` | manifest_test.go | every cut-off stream is ErrBad, never "complete" |
+| `TestHugeCountsRejected` | manifest_test.go | an absurd chunk count is refused before allocating |
+| `TestSaveListLatest` | snapshot_test.go | save, list, latest per root; time beats ID suffix; leftover .tmp ignored; bad IDs refused |
+| `TestManifestThroughStore` | snapshot_test.go | 20,000-entry manifest through the store and back; identical manifest writes nothing |
+| `TestIngestRestoreRoundTrip` | cmd/doppel restore_test.go | empty, small, multi-chunk, nested, executable files restore with same bytes, mode, mtime |
+| `TestIncrementalSkipsUnchangedFiles` | cmd/doppel restore_test.go | 2nd run opens 0 files; after one edit, opens 1; -full opens all |
+| `TestRestoreOlderSnapshot` | cmd/doppel restore_test.go | an older snapshot restores old content and deleted files |
+| `TestRestoreOnlyPrefixAndNoOverwrite` | cmd/doppel restore_test.go | -only limits the set; existing files are not overwritten |
+| `TestRestoreRejectsPathTraversal` | cmd/doppel restore_test.go | a manifest path ../escape.txt is refused; safe files still restored |
 | `TestLoad` | corpus_test.go | title, lowercased metadata keys, body; non-.md ignored; sorted by ID |
 | `TestLoadRejectsBadFiles` | corpus_test.go | missing title or bad metadata line is an error |
 | `TestLoadRejectsDuplicateIDs` | corpus_test.go | two files with one ID rejected |

@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 3 | Backups: manifests stored as chunks (`internal/manifest`), snapshot file as commit point (`internal/snapshot`), incremental ingest skips unchanged files, `doppel restore` and `snapshots` (ADR 0013) |
 | 3 | Profiling: `-cpuprofile -memprofile -blockprofile -mutexprofile -trace -pprof-addr` on every `doppel` command, logged; runtime health in progress logs (ADR 0012) |
 | 3 | Observability: structured logs (`log/slog`, text or JSON, `run_id`), progress, slow-file warnings, per-stage timing report in `doppel ingest`; store takes an injected logger (ADR 0011) |
 | 3 | Storage engine step 2: in-memory index with checkpoint + log replay (`internal/index`), `internal/store` dedupes on write, `cmd/doppel` ingest / stats / verify (ADR 0010) |
@@ -29,7 +30,7 @@ Built parts are solid; planned parts are dashed and grey.
 flowchart LR
     cli["dupfind CLI<br/>parallel hashing (weeks 1-2)"]
     chunk["Chunking engine<br/>FastCDC + chunkstat (week 2)"]
-    store["Storage engine<br/>segment log + index built;<br/>manifests, B+tree next"]
+    store["Storage engine<br/>log, index, snapshots, restore built;<br/>GC, B+tree next"]
     api["S3-style REST API<br/>(weeks 5-6)"]
     kafka["Kafka<br/>async GC"]
     redis["Redis<br/>metadata cache"]
@@ -78,6 +79,14 @@ flowchart TD
     doppelcmd["cmd/doppel<br/>ingest, stats, verify"]
     storepkg["internal/store<br/>dedupe on write"]
     indexpkg["internal/index<br/>map + checkpoint"]
+    manifestpkg["internal/manifest<br/>sorted file list"]
+    snapshotpkg["internal/snapshot<br/>commit point"]
+    doppelcmd --> snapshotpkg
+    doppelcmd --> manifestpkg
+    snapshotpkg --> manifestpkg
+    snapshotpkg --> storepkg
+    snapshotpkg --> chunk
+    manifestpkg --> segment
     doppelcmd --> storepkg
     doppelcmd --> chunk
     doppelcmd --> pool
@@ -389,6 +398,33 @@ flowchart TD
 Checkpoint write: `.tmp` → fsync → rename → fsync dir. Barrier: batches hold
 it shared; Checkpoint takes it exclusively to read the log end and copy
 entries, so no record falls between the checkpoint and the replay.
+
+---
+
+## 12. Snapshots, incremental ingest and restore
+
+[ADR 0013](decisions/0013-manifests-snapshots-incremental.md).
+
+```mermaid
+flowchart TD
+    walk["walk: size, mtime, ctime,<br/>inode, mode (no open)"] --> cmp{"same as previous<br/>snapshot's entry?<br/>chunks still stored?"}
+    cmp -- yes --> reuse["reuse entry<br/>(file not opened)"]
+    cmp -- no --> read["open, FastCDC, Batch:<br/>1 fsync per file"]
+    reuse --> list["entries, sorted by path"]
+    read --> list
+    list --> mf["manifest stream<br/>→ FastCDC → store<br/>(dedupes like data)"]
+    mf --> snap["snapshots/ID.json<br/>tmp → fsync → rename → fsync dir<br/>= commit point"]
+```
+
+```mermaid
+flowchart LR
+    s["snapshot JSON"] --> m["manifest chunks<br/>store.Get, verified"]
+    m --> e["entry: path, mode,<br/>mtime, chunk list"]
+    e --> chk{"filepath.IsLocal?"}
+    chk -- no --> skip["refuse, log"]
+    chk -- yes --> w["write chunks to<br/>path.doppel-tmp"]
+    w --> fin["size check, chmod,<br/>chtimes, rename"]
+```
 
 ---
 

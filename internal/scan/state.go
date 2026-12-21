@@ -42,3 +42,21 @@ func (s State) Same(o State) bool {
 	return s.Size == o.Size && s.ModTime.Equal(o.ModTime) &&
 		s.ctimeSec == o.ctimeSec && s.ctimeNsec == o.ctimeNsec && s.ino == o.ino
 }
+
+// Fields returns everything a State holds, as plain numbers, so it can be
+// stored (in a backup manifest) and compared on a later run. Times are
+// nanoseconds since the Unix epoch.
+func (s State) Fields() (size, mtimeNs, ctimeNs int64, ino uint64) {
+	return s.Size, s.ModTime.UnixNano(), s.ctimeSec*1e9 + s.ctimeNsec, s.ino
+}
+
+// StateFromFields rebuilds a State saved with Fields.
+func StateFromFields(size, mtimeNs, ctimeNs int64, ino uint64) State {
+	return State{
+		Size:      size,
+		ModTime:   time.Unix(0, mtimeNs),
+		ctimeSec:  ctimeNs / 1e9,
+		ctimeNsec: ctimeNs % 1e9,
+		ino:       ino,
+	}
+}

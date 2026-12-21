@@ -22,6 +22,11 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
   in-memory index (checkpointed, rebuildable from the log) finds duplicates
   ([ADR 0010](docs/decisions/0010-index-checkpoint-and-store.md)).
   `cmd/doppel ingest` stores a folder; `stats` and `verify` inspect the store.
+- Backups: each `doppel ingest` saves a snapshot (a sorted manifest of every
+  file's metadata and chunks, itself stored as deduplicated chunks). Re-runs
+  skip files whose size, mtime, ctime and inode are unchanged.
+  `doppel restore` rebuilds files, verified chunk by chunk
+  ([ADR 0013](docs/decisions/0013-manifests-snapshots-incremental.md)).
 - `cmd/triage` searches past incidents and runbooks, and measures search
   quality on an eval set: the retrieval half of the AI failure-triage
   assistant ([ADR 0008](docs/decisions/0008-triage-assistant-retrieval.md)).
@@ -46,6 +51,8 @@ go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 ```bash
 go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents   # writes real data
 go run ./cmd/doppel verify -store ~/doppel-store
+go run ./cmd/doppel snapshots -store ~/doppel-store
+go run ./cmd/doppel restore -store ~/doppel-store -to ~/restored     # latest snapshot
 go run ./cmd/doppel ingest -store ~/doppel-store -cpuprofile cpu.pprof -mutexprofile mutex.pprof ~/Documents
 go tool pprof -top cpu.pprof
 go run ./cmd/doppel ingest -store ~/doppel-store -log-level debug -log-format json -log-file trace.jsonl ~/Documents

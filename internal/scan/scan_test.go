@@ -119,3 +119,21 @@ func mustWrite(t *testing.T, path, body string) {
 		t.Fatal(err)
 	}
 }
+
+func TestStateFieldsRoundTrip(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f")
+	os.WriteFile(p, []byte("abc"), 0o640)
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := StateOf(info)
+	back := StateFromFields(s.Fields())
+	if !back.Same(s) || !s.Same(back) {
+		t.Fatalf("State changed through Fields: %+v vs %+v", s, back)
+	}
+	res, _ := Walk(filepath.Dir(p), Options{})
+	if len(res.Files) != 1 || res.Files[0].Mode != 0o640 {
+		t.Fatalf("Walk mode = %v, want 0640", res.Files[0].Mode)
+	}
+}
