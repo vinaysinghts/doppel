@@ -47,6 +47,33 @@ user's Mac the same table will show whether the 5-minute re-run is read
 speed, per-file open cost (e.g. an endpoint security agent scanning every
 open, or files synced by iCloud), or something else. To be measured.
 
+## The Mac re-run, explained (21 Dec 2026)
+~/Documents, 947,527 files, 31.3 GiB, 18 workers, everything already stored:
+
+| Stage | Worker time | Share | Per file |
+| --- | ---: | ---: | ---: |
+| open file (open + fstat) | 1h33m22s | **99.0%** | 5,913 µs |
+| read + chunk | 31.5 s | 0.6% | 33 µs |
+| idle | 12.6 s | 0.2% | 13 µs |
+| hash | 12.5 s | 0.2% | 13 µs |
+| index lookup | 1.3 s | 0.0% | 1 µs |
+
+- doppel's own work is about 60 µs per file. **Opening each file costs ~5.9 ms**,
+  100× more, and it happens outside doppel, in the kernel.
+- Whole-run rate: about 3,000 opens per second however the work is split, the
+  sign of a shared bottleneck. Leading suspect: an endpoint security agent
+  that checks every open (macOS Endpoint Security "auth open" events). Tests
+  to confirm: `cat` the same files without doppel, and compare files/s at
+  1, 4 and 18 workers.
+- Downloads (few, large files) never showed this: the cost is per open, so it
+  only hurts folders of many small files.
+- **Design consequence:** the only way to make a re-run fast here is to not
+  open unchanged files: compare size, mtime, ctime and inode from the walk
+  with what the last run recorded. That is what file manifests (next step)
+  make possible, and how backup products do incremental scans.
+- Secondary: live heap 639 MiB at the end. The index is ~128 MiB; most of the
+  rest is the walk holding every path in memory. A streaming walk would cap it.
+
 ## Interview angle
 "The tool printed nothing for 6 minutes, so I added structured logs with a run
 ID, progress, slow-file warnings, and a breakdown of where each worker's time
