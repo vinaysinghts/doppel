@@ -46,6 +46,7 @@ go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 ```bash
 go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents   # writes real data
 go run ./cmd/doppel verify -store ~/doppel-store
+go run ./cmd/doppel ingest -store ~/doppel-store -log-level debug -log-format json -log-file trace.jsonl ~/Documents
 go run ./cmd/segbench -dir ~/doppel-bench   # 1/4/16/64 writers, every Put fsynced
 go run ./cmd/triage search "backup failing no space left"
 go run ./cmd/triage eval -v        # recall@1/3/5 and MRR on testdata/triage

@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 3 | Observability: structured logs (`log/slog`, text or JSON, `run_id`), progress, slow-file warnings, per-stage timing report in `doppel ingest`; store takes an injected logger (ADR 0011) |
 | 3 | Storage engine step 2: in-memory index with checkpoint + log replay (`internal/index`), `internal/store` dedupes on write, `cmd/doppel` ingest / stats / verify (ADR 0010) |
 | 3 | Storage engine step 1: append-only segment log (`internal/segment`) with CRC32C records, group commit, torn-tail recovery; `segbench` measures durable writes (ADR 0009) |
 | AI-1 | Triage assistant retrieval: `internal/corpus`, BM25 in `internal/search`, `internal/evalset`, `cmd/triage` (ADR 0008) |

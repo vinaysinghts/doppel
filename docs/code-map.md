@@ -163,18 +163,22 @@ goroutines and reads [`Stats` :502](../internal/segment/segment.go#L502) for the
 
 | # | Where | What happens |
 | --- | --- | --- |
-| 1 | [`ingest` :90](../cmd/doppel/main.go#L90) | Parse flags, validate FastCDC params (default 4/16/128 KiB). |
-| 2 | [`openStore` :55](../cmd/doppel/main.go#L55) → [`store.Open` :73](../internal/store/store.go#L73) | Open the segment log (torn tail cut). [`ReadCheckpoint` :174](../internal/index/index.go#L174): valid → [`FromCheckpoint` :222](../internal/index/index.go#L222) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
+| 1 | [`ingest` :184](../cmd/doppel/main.go#L184) | Parse flags, validate FastCDC params (default 4/16/128 KiB). |
+| 2 | [`openStore` :109](../cmd/doppel/main.go#L109) → [`store.Open` :80](../internal/store/store.go#L80) | Open the segment log (torn tail cut). [`ReadCheckpoint` :174](../internal/index/index.go#L174): valid → [`FromCheckpoint` :222](../internal/index/index.go#L222) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
 | 3 | `ingest` | `scan.Walk`, then `pool.Run`: one FastCDC splitter per worker. |
-| 4 | [`ingestFile` :187](../cmd/doppel/main.go#L187) → [`NewBatch` :138](../internal/store/store.go#L138) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
-| 5 | [`Batch.Add` :145](../internal/store/store.go#L145) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `log.Append` (page cache only) and remember the entry. |
-| 6 | [`Batch.Commit` :170](../internal/store/store.go#L170) | One `log.Sync` for the whole file (data), then [`index.Add` :53](../internal/index/index.go#L53) per entry (pointers). Lost a race → orphan counted. Release the barrier. |
+| 4 | [`ingestFile` :382](../cmd/doppel/main.go#L382) → [`NewBatch` :161](../internal/store/store.go#L161) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
+| 5 | [`Batch.Add` :168](../internal/store/store.go#L168) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `log.Append` (page cache only) and remember the entry. |
+| 6 | [`Batch.Commit` :197](../internal/store/store.go#L197) | One `log.Sync` for the whole file (data), then [`index.Add` :53](../internal/index/index.go#L53) per entry (pointers). Lost a race → orphan counted. Release the barrier. |
 | 7 | `ingestFile` | `Check` the file didn't change while read. |
-| 8 | [`Checkpoint` :222](../internal/store/store.go#L222) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :71](../internal/index/index.go#L71). Release, then [`WriteCheckpoint` :119](../internal/index/index.go#L119): `.tmp`, fsync, rename, fsync dir. |
+| 8 | [`Checkpoint` :257](../internal/store/store.go#L257) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :71](../internal/index/index.go#L71). Release, then [`WriteCheckpoint` :119](../internal/index/index.go#L119): `.tmp`, fsync, rename, fsync dir. |
 | 9 | `ingest` | Print files, chunks new vs dup, bytes written, % saved, fsyncs, orphans. |
+| 10 | [`printStages`](../cmd/doppel/main.go) | Where worker time went: open, read + chunk, hash, index, append, fsync wait, check, idle (ADR 0011). |
 
-`doppel verify` ([`verify` :246](../cmd/doppel/main.go#L246)) scans every record, re-hashes it and checks it is indexed.
-[`Store.Get` :206](../internal/store/store.go#L206) does the same check for one chunk.
+Logging: [`newLogger`](../cmd/doppel/main.go) builds a `slog` logger (text or JSON, `run_id` on every line);
+the store gets it through `store.Options.Logger`. A ticker goroutine logs progress from atomic counters the collector updates.
+
+`doppel verify` ([`verify` :456](../cmd/doppel/main.go#L456)) scans every record, re-hashes it and checks it is indexed.
+[`Store.Get` :241](../internal/store/store.go#L241) does the same check for one chunk.
 
 ---
 
@@ -184,7 +188,7 @@ goroutines and reads [`Stats` :502](../internal/segment/segment.go#L502) for the
 | --- | --- | --- | --- |
 | `cmd/dupfind/main.go` | `main` | `main`, `run` | Find identical files; flags, signals, output |
 | `cmd/chunkstat/main.go` | `main` | `main`, `run` | Measure whole-file vs chunk dedupe |
-| `cmd/doppel/main.go` | `main` | `main`, `run`, `openStore`, `ingest`, `ingestFile`, `stats`, `verify` | Store a folder as deduplicated chunks; inspect and verify the store |
+| `cmd/doppel/main.go` | `main` | `main`, `run`, `logFlags`, `addLogFlags`, `newLogger`, `openStore`, `stages`, `ingest`, `printStages`, `ingestFile`, `stats`, `verify` | Store a folder as deduplicated chunks; inspect and verify the store |
 | `cmd/segbench/main.go` | `main` | `main`, `run`, `bench`, `result` | Durable Puts/s, fsyncs, latency at 1–64 writers |
 | `cmd/triage/main.go` | `main` | `main`, `run`, `index`, `runSearch`, `runEval` | Search incidents; score search on the eval set (ADR 0008) |
 | `internal/scan/scan.go` | `scan` | `File`, `Options`, `Result`, `Walk` | Find regular files, skip hardlinks, record state |
@@ -310,6 +314,9 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestCheckpointAheadOfLogIsIgnored` | store_test.go | checkpoint claiming lost log isn't trusted |
 | `TestConcurrentBatches` | store_test.go | 16 writers, overlapping data, racing checkpoint: each chunk indexed once, appends = distinct + orphans |
 | `TestGetDetectsWrongData` | store_test.go | a pointer to the wrong record is caught by re-hashing |
+| `TestIngestJSONLogsTraceTheRun` | cmd/doppel main_test.go | every log line is JSON with one run_id; start → file → batch → checkpoint → finish all logged; report has the stage table |
+| `TestIngestRejectsBadLogFlags` | cmd/doppel main_test.go | bad -log-level / -log-format exit 2 |
+| `TestReingestAndVerify` | cmd/doppel main_test.go | second ingest writes nothing; verify passes |
 | `TestLoad` | corpus_test.go | title, lowercased metadata keys, body; non-.md ignored; sorted by ID |
 | `TestLoadRejectsBadFiles` | corpus_test.go | missing title or bad metadata line is an error |
 | `TestLoadRejectsDuplicateIDs` | corpus_test.go | two files with one ID rejected |

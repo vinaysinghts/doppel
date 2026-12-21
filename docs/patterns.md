@@ -9,6 +9,7 @@ changes a pattern.
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
 | 3 | Append-only log, segmented log, checksummed framing, group commit (leader/follower), write-then-ack, data before pointer, fail-stop on fsync error, point-in-time recovery, crash-injection test, exhaustive truncation test |
 | 3 | Rebuildable cache (log as source of truth), checkpoint + replay, atomic file replace, checkpoint barrier, batching (one fsync per file), first-writer-wins with orphans, end-to-end verification |
+| 3 | Structured logging, correlation ID (run_id), injected logger, stdout/stderr split, time accounting per stage (with idle), cheap-when-off logging |
 | AI-1 | Eval-driven development, baseline first, inverted index, test-data integrity test |
 | 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
@@ -396,6 +397,34 @@ changes a pattern.
 - **Where:** `search.BM25.postings`: term → list of (document, count).
 - **Why:** a query only touches documents that contain its words, instead of
   scanning every document. The same structure behind every search engine.
+
+---
+
+## Observability patterns
+
+### Structured logging with a correlation ID
+- **Where:** `cmd/doppel` `newLogger`: `log/slog`, text or JSON, every record
+  carries `run_id` ([ADR 0011](decisions/0011-structured-logging-and-stage-timing.md)).
+- **Why:** key=value lines can be filtered and aggregated by tools; one ID
+  pulls one run out of a shared log. The seed of distributed tracing.
+
+### Injected logger
+- **Where:** `store.Options.Logger` (nil = silent).
+- **Why:** a library never decides where output goes; the program does, and
+  tests stay quiet.
+
+### Report on stdout, logs on stderr
+- **Where:** all `doppel` commands.
+- **Why:** `> report.txt` and `2> trace.log` separate cleanly.
+
+### Time accounting per stage, including idle
+- **Where:** `stages` in `cmd/doppel`, `Batch.HashTime` and friends.
+- **Why:** "it's slow" becomes "65% fsync wait" or "26% idle". Idle =
+  workers × wall − busy time: the part a profiler of busy code never shows.
+
+### Cheap when off
+- **Where:** `logger.Enabled` check before building per-file attributes.
+- **Why:** a million debug lines that aren't printed should cost nothing.
 
 ---
 

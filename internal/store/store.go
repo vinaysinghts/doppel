@@ -13,8 +13,10 @@ package store
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -32,6 +34,10 @@ const (
 // Options configure a Store.
 type Options struct {
 	MaxSegmentBytes int64 // 0 means segment.DefaultMaxSegmentBytes
+	// Logger receives the store's events: index rebuild, checkpoints, and at
+	// Debug level every batch commit and orphan. nil means silent. The store
+	// never decides where logs go; the program that uses it does.
+	Logger *slog.Logger
 }
 
 // OpenReport says how the index was rebuilt.
@@ -53,9 +59,10 @@ type Stats struct {
 
 // Store is safe for concurrent use.
 type Store struct {
-	dir string
-	log *segment.Log
-	idx *index.Index
+	dir    string
+	log    *segment.Log
+	idx    *index.Index
+	logger *slog.Logger
 
 	// barrier: batches hold it shared from first Add to Commit; Checkpoint
 	// takes it exclusively, so no record is ever before the checkpoint's
@@ -78,7 +85,17 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 		return nil, rep, err
 	}
 	rep.Log = rec
-	s := &Store{dir: dir, log: log}
+	logger := opt.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	s := &Store{dir: dir, log: log, logger: logger}
+	logger.Debug("segment log opened", "segments", rec.Segments, "tail_records", rec.TailRecords,
+		"truncated_bytes", rec.TruncatedBytes)
+	if rec.ValidAfterCut > 0 {
+		logger.Warn("log corruption: valid records after a bad one", "valid_after_cut", rec.ValidAfterCut,
+			"saved_to", rec.DroppedFile)
+	}
 
 	replay := func(from segment.Position) error {
 		return log.ScanFrom(from, func(loc segment.Location, fp segment.Fingerprint) error {
@@ -120,6 +137,8 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	}
 	rep.Entries = s.idx.Len()
 	rep.Took = time.Since(start)
+	logger.Info("index ready", "checkpoint", rep.Checkpoint, "from_checkpoint", rep.FromCkpt,
+		"replayed", rep.Replayed, "entries", rep.Entries, "took", rep.Took)
 	return s, rep, nil
 }
 
@@ -132,6 +151,10 @@ type Batch struct {
 
 	Chunks, New, Dups int
 	NewBytes          int64
+	Orphans           int
+
+	// Where the batch's time went, for tracing. Add and Commit fill these.
+	HashTime, IndexTime, AppendTime, SyncTime time.Duration
 }
 
 // NewBatch starts a batch. It must be finished with Commit.
@@ -143,17 +166,21 @@ func (s *Store) NewBatch() *Batch {
 // Add stores data unless an identical chunk is already stored or pending in
 // this batch. data is not retained.
 func (b *Batch) Add(data []byte) (segment.Fingerprint, bool, error) {
+	t0 := time.Now()
 	fp := Fingerprint(data)
+	t1 := time.Now()
+	b.HashTime += t1.Sub(t0)
 	b.Chunks++
-	if _, ok := b.s.idx.Get(fp); ok {
-		b.Dups++
-		return fp, true, nil
-	}
-	if _, ok := b.seen[fp]; ok {
+	_, stored := b.s.idx.Get(fp)
+	_, pending := b.seen[fp]
+	t2 := time.Now()
+	b.IndexTime += t2.Sub(t1)
+	if stored || pending {
 		b.Dups++
 		return fp, true, nil
 	}
 	loc, err := b.s.log.Append(fp, data)
+	b.AppendTime += time.Since(t2)
 	if err != nil {
 		return fp, false, err
 	}
@@ -176,14 +203,22 @@ func (b *Batch) Commit() error {
 	if len(b.pending) == 0 {
 		return nil
 	}
-	if err := b.s.log.Sync(); err != nil { // data first ...
+	t0 := time.Now()
+	err := b.s.log.Sync() // data first ...
+	b.SyncTime = time.Since(t0)
+	if err != nil {
 		return err
 	}
 	for _, e := range b.pending { // ... then the pointers
 		if !b.s.idx.Add(e.FP, e.Loc) {
-			b.s.orphans.Add(1) // another batch stored the same chunk first
+			b.Orphans++ // another batch stored the same chunk first
+			b.s.orphans.Add(1)
+			b.s.logger.Debug("orphan", "fingerprint", hex.EncodeToString(e.FP[:6]),
+				"segment", e.Loc.Segment, "offset", e.Loc.Offset, "bytes", e.Loc.Length)
 		}
 	}
+	b.s.logger.Debug("batch committed", "new", b.New, "dups", b.Dups, "new_bytes", b.NewBytes,
+		"orphans", b.Orphans, "fsync_wait", b.SyncTime)
 	return nil
 }
 
@@ -220,11 +255,20 @@ func (s *Store) Get(fp segment.Fingerprint) ([]byte, error) {
 
 // Checkpoint saves the index so the next Open replays only newer records.
 func (s *Store) Checkpoint() (int, error) {
+	t0 := time.Now()
 	s.barrier.Lock() // wait for in-flight batches; no new ones start
+	waited := time.Since(t0)
 	covers := s.log.End()
 	entries := s.idx.Entries()
 	s.barrier.Unlock() // sorting and writing happen without blocking writers
-	return len(entries), index.WriteCheckpoint(filepath.Join(s.dir, ckptName), index.Checkpoint{Covers: covers, Entries: entries})
+	err := index.WriteCheckpoint(filepath.Join(s.dir, ckptName), index.Checkpoint{Covers: covers, Entries: entries})
+	if err != nil {
+		s.logger.Error("checkpoint failed", "err", err)
+		return len(entries), err
+	}
+	s.logger.Info("checkpoint written", "entries", len(entries), "covers_segment", covers.Segment,
+		"covers_offset", covers.Offset, "barrier_wait", waited, "took", time.Since(t0))
+	return len(entries), nil
 }
 
 // Scan calls fn for every record in the log, in order.
