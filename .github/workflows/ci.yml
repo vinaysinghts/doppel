@@ -35,3 +35,23 @@ jobs:
       # or fail. Real performance numbers come from your own machine.
       - name: Benchmarks (smoke)
         run: go test -run x -bench . -benchtime 1x ./...
+
+  # The metrics are only right if the real tools accept them: Prometheus
+  # scrapes a live doppel, alert rules are unit-tested, and every query on the
+  # Grafana dashboard must return data.
+  monitoring:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: deploy/monitoring/check.sh
+        env:
+          SCREENSHOT: ${{ github.workspace }}/dashboard.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dashboard
+          path: dashboard.png
+          if-no-files-found: ignore

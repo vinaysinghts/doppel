@@ -1,0 +1,56 @@
+# promtool test rules alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: a backup that is too old fires, a fresh one does not
+    interval: 1h
+    input_series:
+      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/old",store="/s"}', values: "3600x200"}
+      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/fresh",store="/s"}', values: "3600+3600x200"}
+    alert_rule_test:
+      - {eval_time: 7d, alertname: BackupTooOld, exp_alerts: []}
+      - eval_time: 171h
+        alertname: BackupTooOld
+        exp_alerts:
+          - exp_labels: {severity: critical, source: /old, store: /s}
+            exp_annotations: {summary: "No backup of /old for over 7 days"}
+
+  - name: the first failure ever is seen, because the counter was already there at 0
+    interval: 1m
+    input_series:
+      - {series: 'doppel_jobs_total{kind="gc",status="failed"}', values: "0x5 1x120"}
+    alert_rule_test:
+      - {eval_time: 4m, alertname: JobFailed, exp_alerts: []}
+      - eval_time: 10m
+        alertname: JobFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, kind: gc, status: failed}
+            exp_annotations: {summary: "A gc job failed in the last hour"}
+      - {eval_time: 90m, alertname: JobFailed, exp_alerts: []}
+
+  - name: why the server creates every counter at 0 - born at 1, the failure is missed
+    interval: 1m
+    input_series:
+      - {series: 'doppel_jobs_total{kind="gc",status="failed"}', values: "_x5 1x120"}
+    alert_rule_test:
+      - {eval_time: 10m, alertname: JobFailed, exp_alerts: []}
+
+  - name: a server restart sets counters back to 0 and is not a failure
+    interval: 1m
+    input_series:
+      - {series: 'doppel_jobs_total{kind="gc",status="failed"}', values: "3x5 0x20"}
+    alert_rule_test:
+      - {eval_time: 10m, alertname: JobFailed, exp_alerts: []}
+
+  - name: slow fsync
+    interval: 1m
+    input_series:
+      - {series: 'doppel_fsync_wait_seconds_bucket{le="0.5"}', values: "0+90x30"}
+      - {series: 'doppel_fsync_wait_seconds_bucket{le="1"}', values: "0+100x30"}
+      - {series: 'doppel_fsync_wait_seconds_bucket{le="+Inf"}', values: "0+100x30"}
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SlowFsync
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: {summary: "p99 fsync wait is over 0.5 s: the disk is struggling"}

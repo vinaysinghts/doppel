@@ -32,8 +32,9 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	addr := fl.String("addr", "127.0.0.1:7420", "address to listen on; this machine only")
 	stateDir := fl.String("state", "", "folder for job history (default: doppel in your user config folder)")
 	storeDir := fl.String("store", "", "also list this store")
+	metricsAddr := fl.String("metrics-addr", "", "also serve /metrics, and nothing else, on this address; needed when Prometheus runs in a container")
 	if err := fl.Parse(args); err != nil || fl.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: doppel serve [-addr 127.0.0.1:7420] [-store DIR] [-state DIR]")
+		fmt.Fprintln(stderr, "usage: doppel serve [-addr 127.0.0.1:7420] [-store DIR] [-state DIR] [-metrics-addr 127.0.0.1:7421]")
 		return 2
 	}
 	host, _, err := net.SplitHostPort(*addr)
@@ -68,7 +69,22 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
 	}
-	srv := &http.Server{Handler: newHandler(m), ReadHeaderTimeout: 5 * time.Second,
+	mt := newServerMetrics(m)
+	var metricsSrv *http.Server
+	if *metricsAddr != "" {
+		mln, err := net.Listen("tcp", *metricsAddr)
+		if err != nil {
+			ln.Close()
+			fmt.Fprintf(stderr, "doppel: %v\n", err)
+			return 1
+		}
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", mt.handler())
+		metricsSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+		go metricsSrv.Serve(mln)
+		fmt.Fprintf(stdout, "metrics: http://%s/metrics (anyone who can reach this address can read folder names and sizes)\n", mln.Addr())
+	}
+	srv := &http.Server{Handler: newHandler(m, mt), ReadHeaderTimeout: 5 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }} // ends event streams on Ctrl-C
 	go srv.Serve(ln)
 	fmt.Fprintf(stdout, "doppel UI: http://%s\njob history: %s\nCtrl-C stops the server and any running job\n", ln.Addr(), *stateDir)
@@ -78,6 +94,9 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	srv.Shutdown(stopCtx)
+	if metricsSrv != nil {
+		metricsSrv.Shutdown(stopCtx)
+	}
 	return 0
 }
 
@@ -117,7 +136,9 @@ func guard(next http.Handler) http.Handler {
 	})
 }
 
-func newHandler(m *jobs.Manager) http.Handler {
+const eventsRoute = "GET /api/events"
+
+func newHandler(m *jobs.Manager, mt *serverMetrics) http.Handler {
 	web, _ := fs.Sub(webFiles, "web")
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
@@ -177,8 +198,9 @@ func newHandler(m *jobs.Manager) http.Handler {
 		reply(w, 200, struct{}{})
 	})
 	mux.HandleFunc("GET /api/folders", listFolders)
-	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) { events(m, w, r) })
-	return guard(mux)
+	mux.HandleFunc(eventsRoute, func(w http.ResponseWriter, r *http.Request) { events(m, w, r) })
+	mux.Handle("GET /metrics", mt.handler())
+	return mt.measure(guard(mux))
 }
 
 // events streams job updates as server-sent events: one-way, plain HTTP, and

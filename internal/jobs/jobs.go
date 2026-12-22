@@ -165,6 +165,14 @@ type Event struct {
 // Runner executes one command line, like a process: output and exit code.
 type Runner func(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
+// Observer is told about jobs as they happen, e.g. to count them. Calls are
+// made one at a time with the manager's lock held: be quick, and don't call
+// the manager back.
+type Observer interface {
+	JobProgress(Run) // Run.Progress is set
+	JobFinished(Run)
+}
+
 // Manager owns the queue and the history. Safe for concurrent use.
 type Manager struct {
 	dir  string
@@ -174,6 +182,7 @@ type Manager struct {
 	cfg     config
 	runs    []*Run // oldest first
 	subs    map[chan Event]struct{}
+	obs     Observer // may be nil
 	closing bool
 	wg      sync.WaitGroup
 }
@@ -322,6 +331,22 @@ func (m *Manager) Get(id string) (Run, error) {
 	return c, nil
 }
 
+// Observe sets the observer. Call it before submitting jobs.
+func (m *Manager) Observe(o Observer) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.obs = o
+}
+
+// finished saves and announces a job that has just ended. Called with mu held.
+func (m *Manager) finished(r *Run) {
+	m.save(r)
+	m.publish("run", r.summary())
+	if m.obs != nil {
+		m.obs.JobFinished(r.summary())
+	}
+}
+
 // Submit queues a job. The caller has validated the paths.
 func (m *Manager) Submit(s Spec) (Run, error) {
 	m.mu.Lock()
@@ -423,9 +448,8 @@ func (m *Manager) run(ctx context.Context, r *Run) {
 		r.Status = Failed
 		r.Error = lastError(r.Lines)
 	}
-	m.save(r)
+	m.finished(r)
 	m.prune()
-	m.publish("run", r.summary())
 	m.publish("state", struct{}{}) // snapshots and sizes may have changed
 	m.dispatch()
 }
@@ -460,6 +484,9 @@ func (m *Manager) line(r *Run, l Line) {
 				var p Progress
 				if json.Unmarshal(f["raw"], &p) == nil {
 					r.Progress = &p
+					if m.obs != nil {
+						m.obs.JobProgress(r.summary())
+					}
 					if len(r.Samples) == maxSamples { // keep the whole run, at half the detail
 						for i := 0; i < maxSamples/2; i++ {
 							r.Samples[i] = r.Samples[2*i+1]
@@ -509,8 +536,7 @@ func (m *Manager) Cancel(id string) error {
 	case r.Status == Queued:
 		now := time.Now()
 		r.Status, r.Finished = Canceled, &now
-		m.save(r)
-		m.publish("run", r.summary())
+		m.finished(r)
 		return nil
 	case r.Status != Running:
 		return ErrFinished

@@ -1,0 +1,58 @@
+# Alerts show at http://127.0.0.1:9090/alerts. Sending them anywhere needs an
+# Alertmanager, which isn't set up here. Tests: alerts_test.yml.
+groups:
+  - name: doppel
+    rules:
+      # The one that matters most: it asks "is there a recent backup?", not
+      # "did a job fail?", so it also catches jobs that never ran.
+      - alert: BackupTooOld
+        expr: time() - doppel_backup_last_success_timestamp_seconds > 7 * 86400
+        for: 1h
+        labels: {severity: critical}
+        annotations:
+          summary: "No backup of {{ $labels.source }} for over 7 days"
+      - alert: BackupDamaged
+        expr: increase(doppel_verify_damaged_chunks_total[1d]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "verify found bad or missing chunks; open the verify job for the list"
+      - alert: JobFailed
+        expr: increase(doppel_jobs_total{status="failed"}[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "A {{ $labels.kind }} job failed in the last hour"
+      - alert: NotVerified
+        expr: time() - doppel_verify_last_success_timestamp_seconds > 30 * 86400
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.store }} has not passed verify for over 30 days"
+      - alert: StoreUnreachable
+        expr: doppel_store_up == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.store }} can't be read (unplugged disk?)"
+      - alert: StoreDiskLow
+        expr: doppel_store_disk_free_bytes < 10 * 2^30
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Under 10 GiB free on the disk of {{ $labels.store }}"
+      - alert: SlowFsync
+        expr: histogram_quantile(0.99, sum by (le) (rate(doppel_fsync_wait_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "p99 fsync wait is over 0.5 s: the disk is struggling"
+      - alert: ChunksStoredTwice
+        expr: increase(doppel_ingest_orphans_total[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "The in-flight table let duplicates through; that is a bug (ADR 0015)"
+      - alert: DoppelDown
+        expr: up{job="doppel"} == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "doppel serve isn't answering"

@@ -1,0 +1,5 @@
+apiVersion: 1
+providers:
+  - name: doppel
+    type: file
+    options: {path: /etc/doppel/dashboards}

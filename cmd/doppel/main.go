@@ -5,7 +5,7 @@
 //	doppel snapshots -store DIR
 //	doppel forget    -store DIR (-snapshot ID | -keep-last N)
 //	doppel gc        -store DIR [-min-garbage 0.2] [-dry-run]
-//	doppel serve     [-addr 127.0.0.1:7420] [-store DIR]   web UI
+//	doppel serve     [-addr 127.0.0.1:7420] [-store DIR]   web UI and /metrics
 //	doppel stats     -store DIR
 //	doppel verify    -store DIR
 //
@@ -124,7 +124,8 @@ func openStore(dir string, logger *slog.Logger, stdout io.Writer) (*store.Store,
 	var before runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	s, rep, err := store.Open(dir, store.Options{Logger: logger})
+	s, rep, err := store.Open(dir, store.Options{Logger: logger,
+		ObserveFsync: func(d time.Duration) { fsyncWait.Observe(d.Seconds()) }})
 	if err != nil {
 		return nil, err
 	}

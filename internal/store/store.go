@@ -45,6 +45,9 @@ type Options struct {
 	// Debug level every batch commit and orphan. nil means silent. The store
 	// never decides where logs go; the program that uses it does.
 	Logger *slog.Logger
+	// ObserveFsync, if set, is told how long each batch waited for its fsync.
+	// It is called from many goroutines at once.
+	ObserveFsync func(time.Duration)
 }
 
 // OpenReport says how the index was rebuilt.
@@ -72,6 +75,8 @@ type Store struct {
 	idx    *index.Index
 	logger *slog.Logger
 	lock   *os.File // held until Close
+
+	observeFsync func(time.Duration) // never nil
 
 	// needCkpt is true when the checkpoint on disk doesn't cover the log:
 	// none was loaded, or records had to be replayed after it.
@@ -122,7 +127,11 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Store{dir: dir, log: log, logger: logger, lock: lock,
+	observe := opt.ObserveFsync
+	if observe == nil {
+		observe = func(time.Duration) {}
+	}
+	s := &Store{dir: dir, log: log, logger: logger, lock: lock, observeFsync: observe,
 		inflight: map[segment.Fingerprint]segment.Location{}}
 	fail := func(err error) (*Store, OpenReport, error) {
 		log.Close()
@@ -284,6 +293,7 @@ func (b *Batch) Commit() error {
 	t0 := time.Now()
 	err := b.s.log.Sync() // data first ...
 	b.SyncTime = time.Since(t0)
+	b.s.observeFsync(b.SyncTime)
 	if err != nil {
 		return err
 	}

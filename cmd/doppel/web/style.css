@@ -34,9 +34,17 @@ button.link:hover { text-decoration-color: currentColor; }
 :focus-visible { outline: 3px solid var(--dup); outline-offset: 2px; }
 
 .top { display: flex; align-items: center; gap: 1rem 2rem; flex-wrap: wrap; max-width: 76rem; margin: 0 auto; padding: 1.5rem clamp(1rem, 4vw, 2.5rem) 1rem; }
-.logo { position: relative; font-size: 2.5rem; font-weight: 700; line-height: 1; letter-spacing: -.045em; color: var(--new); padding: 0 .1em .1em 0; }
-.logo::after { content: attr(data-twin) / ""; position: absolute; left: .1em; top: .075em; color: var(--dup); mix-blend-mode: var(--blend); transition: transform .35s cubic-bezier(.3, 1.6, .5, 1); }
-.logo:hover::after { transform: translate(-.1em, -.075em); }
+.logo { line-height: 0; }
+.logo svg { height: 3.25rem; width: auto; overflow: visible; }
+.word { fill: none; stroke: var(--ink); stroke-width: 14; }
+.word .new { stroke: var(--new); }
+.word .dup { stroke: var(--dup); }
+.chunks { isolation: isolate; }
+.chunks rect { transition: transform .35s cubic-bezier(.3, 1.6, .5, 1); }
+.chunks .n { fill: var(--new); }
+.chunks .d { fill: var(--dup); mix-blend-mode: var(--blend); }
+.logo:hover .n { transform: translate(12px, 12px); }
+.logo:hover .d { transform: translate(-12px, -12px); }
 .headline { flex: 1 1 18rem; max-width: 44rem; }
 .top .primary { margin-left: auto; }
 .conn { color: var(--bad); }

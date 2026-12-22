@@ -23,7 +23,7 @@ func startUI(t *testing.T) (*httptest.Server, *jobs.Manager) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(newHandler(m))
+	srv := httptest.NewServer(newHandler(m, newServerMetrics(m)))
 	t.Cleanup(func() { m.Close(); srv.CloseClientConnections(); srv.Close() })
 	return srv, m
 }
