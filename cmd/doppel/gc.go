@@ -113,6 +113,9 @@ func gc(args []string, stdout, stderr io.Writer) int {
 		rep.Segments, units.Bytes(rep.LiveBytes), units.Bytes(rep.GarbageBytes), pct)
 	fmt.Fprintf(stdout, "compacted %d segments: copied %s live, %s %s\n",
 		rep.Compacted, units.Bytes(rep.CopiedBytes), verb, units.Bytes(rep.FreedBytes-rep.CopiedBytes))
+	if left := rep.GarbageBytes - (rep.FreedBytes - rep.CopiedBytes); left > 0 {
+		fmt.Fprintf(stdout, "left in place: %s, in segments under the %.0f%% -min-garbage threshold\n", units.Bytes(left), 100**minGarbage)
+	}
 	fmt.Fprintf(stdout, "index entries dropped (no snapshot uses them): %d\n", rep.IndexDropped)
 	if rep.MissingChunks > 0 {
 		fmt.Fprintf(stdout, "WARNING: snapshots reference %d chunks the store doesn't have; run doppel verify\n", rep.MissingChunks)

@@ -9,7 +9,7 @@ import (
 
 // GCOptions control a garbage collection pass.
 type GCOptions struct {
-	// MinGarbage: a sealed segment is compacted only when at least this share
+	// MinGarbage: a segment is compacted only when at least this share
 	// of its bytes is garbage (0.2 = 20%). Copying a mostly-live segment to
 	// free a little space costs more writes than it saves.
 	MinGarbage float64
@@ -20,14 +20,13 @@ type GCOptions struct {
 // GCReport says what a pass found and did.
 type GCReport struct {
 	LiveChunks    int   // fingerprints the snapshots reference
-	Segments      int   // sealed segments examined
-	LiveBytes     int64 // record bytes still needed, in sealed segments
+	Segments      int   // segments examined
+	LiveBytes     int64 // record bytes still needed
 	GarbageBytes  int64 // record bytes nothing needs: unreferenced chunks and orphan copies
 	Compacted     int   // segments rewritten or dropped
 	CopiedBytes   int64 // live bytes moved out of compacted segments
 	FreedBytes    int64 // segment file bytes deleted
 	IndexDropped  int   // index entries removed (chunks no snapshot uses)
-	ActiveSkipped int64 // bytes in the active segment (never compacted)
 	MissingChunks int   // referenced by a snapshot but not in the store: damage, reported
 	Took          time.Duration
 }
@@ -55,7 +54,7 @@ type move struct {
 // can dedupe against a chunk GC is about to drop.
 //
 // Crash safety, step by step:
-//  0. seal the active segment, so nothing written so far is out of reach
+//  0. if the active segment was chosen, seal it (it can't be deleted otherwise)
 //  1. copy live records out of the chosen segments (appended, like new data)
 //  2. fsync                       — crash before here: copies are orphans
 //  3. repoint the index; drop entries for unreferenced chunks
@@ -71,32 +70,25 @@ func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCRepo
 	s.barrier.Lock() // no batch in flight while we move things
 	defer s.barrier.Unlock()
 
-	if !opt.DryRun {
-		// Everything written so far becomes eligible; GC's own copies go into
-		// the fresh active segment.
-		if err := s.log.Seal(); err != nil {
-			return rep, err
-		}
-	}
 	segs, err := s.log.Segments()
 	if err != nil {
 		return rep, err
 	}
 	type segStat struct {
 		id               uint32
+		active           bool
 		size, live, dead int64
 		liveRecs         []segment.Location
 		liveFPs          []segment.Fingerprint
 	}
 	var stats []segStat
 	for _, sg := range segs {
-		if sg.Active && (!opt.DryRun || sg.Size == 0) {
-			rep.ActiveSkipped += sg.Size
+		if sg.Size == 0 {
 			continue
 		}
-		st := segStat{id: sg.ID, size: sg.Size}
+		st := segStat{id: sg.ID, active: sg.Active, size: sg.Size}
 		scan := func(fn func(segment.Location, segment.Fingerprint) error) error {
-			if sg.Active { // dry run: measure it as if it were sealed
+			if sg.Active { // measured like the others; sealed below only if chosen
 				return s.log.ScanFrom(segment.Position{Segment: sg.ID}, fn)
 			}
 			return s.log.ScanSegment(sg.ID, fn)
@@ -156,6 +148,23 @@ func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCRepo
 		}
 		rep.Took = time.Since(start)
 		return rep, nil
+	}
+
+	if len(chosen) == 0 && len(drop) == 0 {
+		// Nothing to do, so write nothing: no seal, no checkpoint.
+		rep.Took = time.Since(start)
+		s.logger.Info("gc: nothing worth compacting", "segments", rep.Segments,
+			"garbage_bytes", rep.GarbageBytes, "min_garbage", opt.MinGarbage, "took", rep.Took)
+		return rep, nil
+	}
+
+	// 0. the active segment can be compacted only once it is sealed
+	for _, st := range chosen {
+		if st.active {
+			if err := s.log.Seal(); err != nil {
+				return rep, err
+			}
+		}
 	}
 
 	// 1. copy live records out

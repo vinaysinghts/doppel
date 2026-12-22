@@ -96,6 +96,10 @@ lock on every chunk. At 0.5% extra writes (below) it isn't worth it yet.
 - macOS `top` showed the process cycling through stuck → sleeping → running:
   "stuck" is uninterruptible wait, mostly inside F_FULLFSYNC.
 
+**Update (23 Dec 2026):** GC on this store could reclaim only 113.7 of
+598.1 MiB of orphans economically (ADR 0014). Decision 6 is to be replaced by
+an in-flight table.
+
 ## Known limits
 - Whole index in RAM (see the numbers above).
 - Checkpoint rewrites every entry each time (fine at millions, not billions).

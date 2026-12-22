@@ -436,11 +436,11 @@ keeps ingest and GC from running at the same time.
 
 ```mermaid
 flowchart TD
-    mark["mark: read every snapshot's manifest<br/>→ set of needed fingerprints<br/>(abort if any is unreadable)"] --> seal["0. seal the active segment"]
-    seal --> scan["scan each sealed segment:<br/>live = marked AND index points here"]
+    mark["mark: read every snapshot's manifest<br/>→ set of needed fingerprints<br/>(abort if any is unreadable)"] --> scan["scan each segment:<br/>live = marked AND index points here"]
     scan --> pick{"garbage ≥ min-garbage?"}
-    pick -- no --> keep["leave it"]
-    pick -- yes --> copy["1. copy live records to the log end"]
+    pick -- no --> keep["leave it<br/>(none chosen: write nothing)"]
+    pick -- yes --> seal["0. seal it if active"]
+    seal --> copy["1. copy live records to the log end"]
     copy --> sync["2. fsync"]
     sync --> repoint["3. index: compare-and-swap to new location;<br/>drop unmarked entries"]
     repoint --> ck["4. checkpoint"]

@@ -75,6 +75,9 @@ type Store struct {
 	// needCkpt is true when the checkpoint on disk doesn't cover the log:
 	// none was loaded, or records had to be replayed after it.
 	needCkpt bool
+	// ckptAppends is the log's append count when the last checkpoint was
+	// taken: Close skips the checkpoint if nothing was appended since.
+	ckptAppends atomic.Int64
 
 	// barrier: batches hold it shared from first Add to Commit; Checkpoint
 	// takes it exclusively, so no record is ever before the checkpoint's
@@ -283,21 +286,23 @@ func (s *Store) Checkpoint() (int, error) {
 	waited := time.Since(t0)
 	covers := s.log.End()
 	entries := s.idx.Entries()
+	appends := s.log.Stats().Appends
 	s.barrier.Unlock() // sorting and writing happen without blocking writers
-	return s.writeCheckpoint(covers, entries, t0, waited)
+	return s.writeCheckpoint(covers, entries, appends, t0, waited)
 }
 
 // checkpointHeld is Checkpoint for a caller already holding the barrier (GC).
 func (s *Store) checkpointHeld() (int, error) {
-	return s.writeCheckpoint(s.log.End(), s.idx.Entries(), time.Now(), 0)
+	return s.writeCheckpoint(s.log.End(), s.idx.Entries(), s.log.Stats().Appends, time.Now(), 0)
 }
 
-func (s *Store) writeCheckpoint(covers segment.Position, entries []index.Entry, t0 time.Time, waited time.Duration) (int, error) {
+func (s *Store) writeCheckpoint(covers segment.Position, entries []index.Entry, appends int64, t0 time.Time, waited time.Duration) (int, error) {
 	err := index.WriteCheckpoint(filepath.Join(s.dir, ckptName), index.Checkpoint{Covers: covers, Entries: entries})
 	if err != nil {
 		s.logger.Error("checkpoint failed", "err", err)
 		return len(entries), err
 	}
+	s.ckptAppends.Store(appends)
 	s.logger.Info("checkpoint written", "entries", len(entries), "covers_segment", covers.Segment,
 		"covers_offset", covers.Offset, "barrier_wait", waited, "took", time.Since(t0))
 	return len(entries), nil
@@ -326,7 +331,8 @@ func (s *Store) Stats() Stats {
 // verify, stats) writes nothing.
 func (s *Store) Close() error {
 	var err error
-	if s.needCkpt || s.log.Stats().Appends > 0 {
+	n := s.log.Stats().Appends
+	if n != s.ckptAppends.Load() || (s.needCkpt && n == 0) {
 		_, err = s.Checkpoint()
 	}
 	if cerr := s.log.Close(); err == nil {

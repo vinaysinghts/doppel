@@ -261,12 +261,14 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	// 1. Every record is intact: CRC and a fresh hash of its data.
 	var records, bad, garbage int
+	var allBytes, garbageBytes int64
 	locs := map[segment.Location]bool{}
 	err = s.Scan(func(loc segment.Location, fp segment.Fingerprint) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		records++
+		allBytes += int64(loc.Length)
 		_, data, err := s.Read(loc)
 		if err != nil || store.Fingerprint(data) != fp {
 			bad++
@@ -277,6 +279,7 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		locs[loc] = true
 		if cur, ok := s.Lookup(fp); !ok || cur != loc {
 			garbage++ // unreferenced or an orphan copy: GC's job, not damage
+			garbageBytes += int64(loc.Length)
 		}
 		return nil
 	})
@@ -298,8 +301,12 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			missing++
 		}
 	}
-	fmt.Fprintf(stdout, "verified %d records in %s: %d bad; %d snapshots need %d chunks, %d missing; %d garbage records (run doppel gc)\n",
-		records, time.Since(start).Round(time.Millisecond), bad, nsnap, len(live), missing, garbage)
+	fmt.Fprintf(stdout, "verified %d records in %s: %d bad; %d snapshots need %d chunks, %d missing\n",
+		records, time.Since(start).Round(time.Millisecond), bad, nsnap, len(live), missing)
+	if garbage > 0 {
+		fmt.Fprintf(stdout, "garbage: %d records, %s (%.1f%% of the store): harmless; doppel gc reclaims it where a segment has enough of it\n",
+			garbage, units.Bytes(garbageBytes), 100*float64(garbageBytes)/float64(max(allBytes, 1)))
+	}
 	logger.Info("verify finished", "records", records, "bad", bad, "snapshots", nsnap, "missing", missing, "garbage", garbage)
 	if bad > 0 || missing > 0 {
 		return 1

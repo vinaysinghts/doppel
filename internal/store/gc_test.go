@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/vinaysinghts/doppel/internal/segment"
 )
@@ -169,4 +170,41 @@ func TestGCCrashAtEveryStep(t *testing.T) {
 			checkLive(t, s)
 		})
 	}
+}
+
+// A GC with nothing worth compacting must not write: no sealed segment, no
+// checkpoint. A GC that does work writes exactly one checkpoint, not a second
+// one on Close.
+func TestGCWritesOnlyWhenNeeded(t *testing.T) {
+	dir, s, live := gcStore(t)
+	ckpt := filepath.Join(dir, ckptName)
+	if _, err := s.GC(live, GCOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	afterGC, err := os.Stat(ckpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	s.Close()
+	afterClose, _ := os.Stat(ckpt)
+	if !afterClose.ModTime().Equal(afterGC.ModTime()) {
+		t.Fatal("Close rewrote the checkpoint GC had just written")
+	}
+
+	s, _ = mustOpen(t, dir)
+	before, _ := s.log.Segments()
+	rep, err := s.GC(live, GCOptions{MinGarbage: 0.2})
+	if err != nil || rep.Compacted != 0 {
+		t.Fatalf("second GC: %+v, %v", rep, err)
+	}
+	after, _ := s.log.Segments()
+	s.Close()
+	st, _ := os.Stat(ckpt)
+	if len(after) != len(before) || !st.ModTime().Equal(afterGC.ModTime()) {
+		t.Fatalf("a GC with nothing to do wrote to the store: %d segments, was %d", len(after), len(before))
+	}
+	s, _ = mustOpen(t, dir)
+	defer s.Close()
+	checkLive(t, s)
 }

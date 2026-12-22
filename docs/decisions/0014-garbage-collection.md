@@ -32,13 +32,15 @@ segment's live records to the end of the log, then delete the whole file. A
 segment is chosen when at least `-min-garbage` (default 20%) of its bytes are
 garbage. Below that, the copying costs more writes than it frees.
 
-### 3. Seal first
-GC first seals the active segment. Found by the end-to-end test: with
+### 3. Seal the active segment when it is worth compacting
+GC measures the active segment too, and seals it if it is chosen. A pass that
+chooses nothing writes nothing.
+ Found by the end-to-end test: with
 256 MiB segments, a small store lives entirely in the active segment, which
-GC never touches, so nothing was ever freed.
+GC then never touched, so nothing was ever freed.
 
 ### 4. Crash-safe order
-0. seal the active segment
+0. seal the active segment, if it was chosen
 1. copy live records out of the chosen segments
 2. fsync the copies
 3. repoint the index (compare-and-swap); drop entries for unmarked chunks
@@ -85,6 +87,33 @@ written per byte freed.** All the data was in one large segment that was only
 usually written together), so fewer live bytes get copied; the price is more
 files and more frequent rotation. This is the same trade-off as LSM-tree
 compaction and SSD garbage collection, and the threshold is the main control.
+
+## Results: the Documents store on the Mac (23 Dec 2026)
+3 identical snapshots, 86 segments, 21.4 GiB, default 20% threshold:
+
+| | Before | After first GC |
+| --- | ---: | ---: |
+| Garbage | 598.1 MiB (2.7%) | 484.5 MiB (2.2%) |
+| Garbage records | 34,527 | 28,513 |
+| Segments compacted | | 2 of 86 |
+| Copied / freed | | 398.3 / 113.7 MiB (3.5 : 1) |
+| GC time | | 6.9 s (mark 1.1 s) |
+
+- All of it is orphans: 34,527 is exactly the 3,535 + 30,992 counted by the
+  two ingests (ADR 0010), and no index entries were dropped.
+- **Orphans are spread thin**, so 84 segments stayed under the threshold.
+  Compacting a segment with garbage share g copies (1-g)/g bytes per byte
+  freed: 4 at 20%, 19 at 5%. Freeing the last 484.5 MiB would copy up to
+  20.8 GiB, about 44 : 1. The threshold is right to refuse.
+- **Consequence:** GC is the wrong tool for orphans. Decision 6 of ADR 0010
+  ("leave them for GC") assumed GC would get them back cheaply. It doesn't:
+  prevent them at write time with an in-flight table.
+- `verify` read all 21 GiB in 17.7 s: 86 large files, against 5+ minutes to
+  open 966,832 small ones (ADR 0011). Some of it may have come from the page
+  cache, since GC had just scanned the same files.
+- Fixed after this run: a GC with nothing to do still sealed a segment and
+  wrote a checkpoint; a GC that did work checkpointed again on Close; and
+  verify said "run doppel gc" for garbage GC had just declined to collect.
 
 ## Known limits
 - GC and ingest can't run at the same time (the lock makes the second one wait
