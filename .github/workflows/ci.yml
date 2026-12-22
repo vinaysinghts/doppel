@@ -46,6 +46,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - run: npm install --no-save --prefix deploy/monitoring playwright-core@1.54.0
       - run: deploy/monitoring/check.sh
         env:
           SCREENSHOT: ${{ github.workspace }}/dashboard.png

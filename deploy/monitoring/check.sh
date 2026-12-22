@@ -61,8 +61,7 @@ while IFS= read -r expr; do
   if ! has_data "${expr//\$__rate_interval/5m}" >/dev/null; then echo "no data: $expr"; bad=1; fi
 done < <(jq -r '.panels[].targets[].expr' grafana/dashboards/doppel.json)
 [ $bad -eq 0 ] && echo "ok: every dashboard query returns data"
-if [ -n "${SCREENSHOT:-}" ]; then
-  google-chrome --headless --no-sandbox --hide-scrollbars --window-size=1500,1650 --timeout=15000 \
-    --screenshot="$SCREENSHOT" "http://127.0.0.1:3000/d/doppel/doppel?from=now-5m&to=now&kiosk" || true
+if [ -n "${SCREENSHOT:-}" ]; then # needs playwright-core (npm) and Chrome
+  node render.js "$SCREENSHOT" || bad=1
 fi
 exit $bad
