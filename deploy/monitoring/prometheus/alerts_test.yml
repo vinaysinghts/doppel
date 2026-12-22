@@ -3,10 +3,12 @@ rule_files: [alerts.yml]
 evaluation_interval: 1m
 tests:
   - name: a backup that is too old fires, a fresh one does not
-    interval: 1h
+    # Not 1h: a series with no sample for 5 minutes counts as gone, which
+    # would keep restarting the alert's "for: 1h".
+    interval: 1m
     input_series:
-      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/old",store="/s"}', values: "3600x200"}
-      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/fresh",store="/s"}', values: "3600+3600x200"}
+      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/old",store="/s"}', values: "3600x10500"}
+      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/fresh",store="/s"}', values: "3600+60x10500"}
     alert_rule_test:
       - {eval_time: 7d, alertname: BackupTooOld, exp_alerts: []}
       - eval_time: 171h
