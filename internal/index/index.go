@@ -60,6 +60,25 @@ func (ix *Index) Add(fp segment.Fingerprint, loc segment.Location) bool {
 	return true
 }
 
+// Delete removes fp. GC uses it for chunks no snapshot references.
+func (ix *Index) Delete(fp segment.Fingerprint) {
+	ix.mu.Lock()
+	delete(ix.m, fp)
+	ix.mu.Unlock()
+}
+
+// Replace moves fp from old to new, only if it still points at old (compare
+// and swap). GC uses it after copying a live record to a new segment.
+func (ix *Index) Replace(fp segment.Fingerprint, old, new segment.Location) bool {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if cur, ok := ix.m[fp]; !ok || cur != old {
+		return false
+	}
+	ix.m[fp] = new
+	return true
+}
+
 // Len is the number of entries.
 func (ix *Index) Len() int {
 	ix.mu.RLock()

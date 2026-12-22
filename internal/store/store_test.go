@@ -104,7 +104,7 @@ func TestReopenWithoutCheckpointRebuildsFromLog(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := mustOpen(t, dir)
 	putN(t, s, 0, 200)
-	s.log.Close() // no checkpoint: as if the process died
+	s.crash() // no checkpoint: as if the process died
 	os.Remove(filepath.Join(dir, ckptName))
 
 	s, rep := mustOpen(t, dir)
@@ -124,7 +124,7 @@ func TestCheckpointThenReplayOnlyTheTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	putN(t, s, 300, 320)
-	s.log.Close() // crash after the checkpoint: 20 records only in the log
+	s.crash() // crash after the checkpoint: 20 records only in the log
 
 	s, rep := mustOpen(t, dir)
 	defer s.Close()
@@ -257,4 +257,22 @@ func TestReadOnlySessionWritesNoCheckpoint(t *testing.T) {
 	if c, _ := os.Stat(path); c.ModTime().Equal(before.ModTime()) {
 		t.Fatal("checkpoint not rewritten after a write")
 	}
+}
+
+// crash stops the store without a checkpoint, as kill -9 would: the log is
+// closed and the lock released (the kernel does that when a process dies).
+func (s *Store) crash() {
+	s.log.Close()
+	s.lock.Close()
+}
+
+func TestSecondOpenIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := mustOpen(t, dir)
+	if _, _, err := Open(dir, Options{}); !errors.Is(err, ErrLocked) {
+		t.Fatalf("second Open = %v, want ErrLocked", err)
+	}
+	s.Close()
+	s2, _ := mustOpen(t, dir) // released on Close
+	s2.Close()
 }

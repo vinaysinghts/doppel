@@ -220,3 +220,65 @@ func Latest(storeDir, root string) (Snapshot, bool, error) {
 	}
 	return Snapshot{}, false, nil
 }
+
+// LiveSet is GC's mark phase: every fingerprint any snapshot needs, its
+// manifest chunks and every file chunk listed in it. If any snapshot can't be
+// read completely it fails: GC must never run on a partial mark, or it would
+// delete data a snapshot still needs.
+func LiveSet(st *store.Store, storeDir string) (map[segment.Fingerprint]struct{}, int, error) {
+	all, err := List(storeDir)
+	if err != nil {
+		return nil, 0, err
+	}
+	live := map[segment.Fingerprint]struct{}{}
+	for _, s := range all {
+		for _, h := range s.Manifest {
+			var fp segment.Fingerprint
+			if b, err := hex.DecodeString(h); err != nil || len(b) != len(fp) {
+				return nil, 0, fmt.Errorf("snapshot %s: bad manifest fingerprint %q", s.ID, h)
+			} else {
+				copy(fp[:], b)
+			}
+			live[fp] = struct{}{}
+		}
+		mr, err := OpenManifest(st, s)
+		if err != nil {
+			return nil, 0, fmt.Errorf("snapshot %s: %w", s.ID, err)
+		}
+		for {
+			e, err := mr.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, 0, fmt.Errorf("snapshot %s: %w (refusing to GC on an incomplete mark)", s.ID, err)
+			}
+			for _, fp := range e.Chunks {
+				live[fp] = struct{}{}
+			}
+		}
+	}
+	return live, len(all), nil
+}
+
+// Forget deletes snapshot files (not their data: GC does that).
+func Forget(storeDir string, ids []string) error {
+	dir := filepath.Join(storeDir, dirName)
+	for _, id := range ids {
+		if _, err := Load(storeDir, id); err != nil {
+			return err
+		}
+		if err := os.Remove(filepath.Join(dir, id+".json")); err != nil {
+			return err
+		}
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}

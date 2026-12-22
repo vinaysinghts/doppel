@@ -233,3 +233,42 @@ func TestRestoreOnlyNoMatchExplains(t *testing.T) {
 		t.Fatalf("exit %d, stderr:\n%s", code, e.String())
 	}
 }
+
+// Forget the old snapshot, collect garbage: space comes back, the latest
+// snapshot still restores exactly, the forgotten one is gone.
+func TestForgetAndGC(t *testing.T) {
+	tree, st := makeTree(t), filepath.Join(t.TempDir(), "store")
+	ingestQuiet(t, st, tree, "-full")
+	// Replace the big files with new content, so the old chunks become garbage.
+	nb := make([]byte, 700<<10)
+	for i := range nb {
+		nb[i] = byte(i * 13)
+	}
+	os.WriteFile(filepath.Join(tree, "dir/big.bin"), nb, 0o644)
+	os.Remove(filepath.Join(tree, "dir/deep/copy.bin"))
+	ingestQuiet(t, st, tree)
+	snaps, _ := snapshot.List(st)
+	if len(snaps) != 2 {
+		t.Fatalf("%d snapshots", len(snaps))
+	}
+	if out := doppel(t, "forget", "-store", st, "-keep-last", "1"); !strings.Contains(out, "forgot 1 snapshots") {
+		t.Fatalf("forget:\n%s", out)
+	}
+	dry := doppel(t, "gc", "-store", st, "-dry-run", "-min-garbage", "0", "-log-level", "error")
+	if !strings.Contains(dry, "would free") {
+		t.Fatalf("dry run:\n%s", dry)
+	}
+	out := doppel(t, "gc", "-store", st, "-min-garbage", "0", "-log-level", "error")
+	if !strings.Contains(out, "index entries dropped") || strings.Contains(out, "WARNING") {
+		t.Fatalf("gc:\n%s", out)
+	}
+	dest := filepath.Join(t.TempDir(), "r")
+	doppel(t, "restore", "-store", st, "-to", dest, "-log-level", "error")
+	sameTree(t, tree, dest)
+	var o, e bytes.Buffer
+	if code := run(context.Background(), []string{"restore", "-store", st, "-snapshot", snaps[0].ID,
+		"-to", t.TempDir(), "-log-level", "error"}, &o, &e); code == 0 {
+		t.Fatal("restored a forgotten snapshot")
+	}
+	doppel(t, "verify", "-store", st, "-log-level", "error")
+}

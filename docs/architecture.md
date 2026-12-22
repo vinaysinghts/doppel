@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 3 | Garbage collection: mark (every snapshot) and sweep, crash-safe segment compaction, store lock (`flock`), `doppel forget` and `gc`; verify checks restorability (ADR 0014) |
 | 3 | Backups: manifests stored as chunks (`internal/manifest`), snapshot file as commit point (`internal/snapshot`), incremental ingest skips unchanged files, `doppel restore` and `snapshots` (ADR 0013) |
 | 3 | Profiling: `-cpuprofile -memprofile -blockprofile -mutexprofile -trace -pprof-addr` on every `doppel` command, logged; runtime health in progress logs (ADR 0012) |
 | 3 | Observability: structured logs (`log/slog`, text or JSON, `run_id`), progress, slow-file warnings, per-stage timing report in `doppel ingest`; store takes an injected logger (ADR 0011) |
@@ -30,7 +31,7 @@ Built parts are solid; planned parts are dashed and grey.
 flowchart LR
     cli["dupfind CLI<br/>parallel hashing (weeks 1-2)"]
     chunk["Chunking engine<br/>FastCDC + chunkstat (week 2)"]
-    store["Storage engine<br/>log, index, snapshots, restore built;<br/>GC, B+tree next"]
+    store["Storage engine<br/>log, index, snapshots, restore, GC built;<br/>B+tree next"]
     api["S3-style REST API<br/>(weeks 5-6)"]
     kafka["Kafka<br/>async GC"]
     redis["Redis<br/>metadata cache"]
@@ -425,6 +426,29 @@ flowchart LR
     chk -- yes --> w["write chunks to<br/>path.doppel-tmp"]
     w --> fin["size check, chmod,<br/>chtimes, rename"]
 ```
+
+---
+
+## 13. Garbage collection
+
+[ADR 0014](decisions/0014-garbage-collection.md). `flock` on `store/lock`
+keeps ingest and GC from running at the same time.
+
+```mermaid
+flowchart TD
+    mark["mark: read every snapshot's manifest<br/>→ set of needed fingerprints<br/>(abort if any is unreadable)"] --> seal["0. seal the active segment"]
+    seal --> scan["scan each sealed segment:<br/>live = marked AND index points here"]
+    scan --> pick{"garbage ≥ min-garbage?"}
+    pick -- no --> keep["leave it"]
+    pick -- yes --> copy["1. copy live records to the log end"]
+    copy --> sync["2. fsync"]
+    sync --> repoint["3. index: compare-and-swap to new location;<br/>drop unmarked entries"]
+    repoint --> ck["4. checkpoint"]
+    ck --> rm["5. delete old segments, fsync dir"]
+```
+
+A crash before step 4 leaves extra copies; after it, only garbage. Never a
+pointer to missing data.
 
 ---
 

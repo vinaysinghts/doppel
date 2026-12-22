@@ -498,6 +498,124 @@ func (l *Log) ScanFrom(from Position, fn func(Location, Fingerprint) error) erro
 	return nil
 }
 
+// Seal starts a new active segment if the current one holds any records, so
+// that everything written so far sits in sealed segments. GC calls it first:
+// otherwise up to a whole segment of garbage could never be reclaimed.
+func (l *Log) Seal() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return ErrClosed
+	}
+	if l.failed != nil {
+		return l.failed
+	}
+	if l.size == 0 {
+		return nil
+	}
+	if err := l.rotate(); err != nil {
+		l.failed = err
+		return err
+	}
+	return nil
+}
+
+// SegmentInfo describes one segment file.
+type SegmentInfo struct {
+	ID     uint32
+	Size   int64
+	Active bool // the one being appended to; never compacted or removed
+}
+
+// Segments lists the segment files, oldest first.
+func (l *Log) Segments() ([]SegmentInfo, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil, ErrClosed
+	}
+	out := make([]SegmentInfo, 0, len(l.order))
+	for _, id := range l.order {
+		info := SegmentInfo{ID: id, Active: id == l.activeID}
+		if info.Active {
+			info.Size = l.size
+		} else {
+			st, err := l.files[id].Stat()
+			if err != nil {
+				return nil, err
+			}
+			info.Size = st.Size()
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+// ScanSegment calls fn for every record of one sealed segment.
+func (l *Log) ScanSegment(id uint32, fn func(Location, Fingerprint) error) error {
+	l.mu.Lock()
+	f, ok := l.files[id]
+	active, closed := id == l.activeID, l.closed
+	l.mu.Unlock()
+	switch {
+	case closed:
+		return ErrClosed
+	case !ok:
+		return fmt.Errorf("%w: segment %d", ErrBadPosition, id)
+	case active:
+		return fmt.Errorf("segment: %d is the active segment", id)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	b := make([]byte, st.Size())
+	if _, err := f.ReadAt(b, 0); err != nil {
+		return err
+	}
+	for off := 0; off < len(b); {
+		fp, data, n, err := decode(b[off:])
+		if err != nil {
+			return fmt.Errorf("%w: %s offset %d", ErrCorrupt, segName(id), off)
+		}
+		if err := fn(Location{Segment: id, Offset: int64(off), Length: uint32(len(data))}, fp); err != nil {
+			return err
+		}
+		off += n
+	}
+	return nil
+}
+
+// Remove deletes a sealed segment file. The caller must make sure nothing
+// points into it any more (GC moves live records out first). The directory
+// is fsynced, so the removal itself is durable.
+func (l *Log) Remove(id uint32) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return ErrClosed
+	}
+	f, ok := l.files[id]
+	if !ok {
+		return fmt.Errorf("%w: segment %d", ErrBadPosition, id)
+	}
+	if id == l.activeID {
+		return fmt.Errorf("segment: refusing to remove the active segment %d", id)
+	}
+	f.Close()
+	if err := os.Remove(filepath.Join(l.dir, segName(id))); err != nil {
+		return err
+	}
+	delete(l.files, id)
+	for i, x := range l.order {
+		if x == id {
+			l.order = append(l.order[:i], l.order[i+1:]...)
+			break
+		}
+	}
+	return syncDir(l.dir)
+}
+
 // Stats returns counters since Open.
 func (l *Log) Stats() Stats {
 	return Stats{Appends: l.appends.Load(), Syncs: l.syncs.Load(), Bytes: l.bytes.Load()}

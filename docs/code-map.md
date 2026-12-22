@@ -155,7 +155,7 @@ flowchart TD
 | 8 | [`Scan` :418](../internal/segment/segment.go#L418) | Every segment, every record, in order, CRC checked: how the index will be rebuilt. |
 
 `segbench` ([`bench` :101](../cmd/segbench/main.go#L101)) runs N Puts across W
-goroutines and reads [`Stats` :502](../internal/segment/segment.go#L502) for the fsync count.
+goroutines and reads [`Stats` :620](../internal/segment/segment.go#L620) for the fsync count.
 
 ---
 
@@ -164,21 +164,21 @@ goroutines and reads [`Stats` :502](../internal/segment/segment.go#L502) for the
 | # | Where | What happens |
 | --- | --- | --- |
 | 1 | [`ingest` :75](../cmd/doppel/ingest.go#L75) | Parse flags, validate FastCDC params (default 4/16/128 KiB). |
-| 2 | [`openStore` :113](../cmd/doppel/main.go#L113) → [`store.Open` :80](../internal/store/store.go#L80) | Open the segment log (torn tail cut). [`ReadCheckpoint` :174](../internal/index/index.go#L174): valid → [`FromCheckpoint` :222](../internal/index/index.go#L222) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
+| 2 | [`openStore` :120](../cmd/doppel/main.go#L120) → [`store.Open` :92](../internal/store/store.go#L92) | Open the segment log (torn tail cut). [`ReadCheckpoint` :193](../internal/index/index.go#L193): valid → [`FromCheckpoint` :241](../internal/index/index.go#L241) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
 | 3 | `ingest` | `scan.Walk`, then `pool.Run`: one FastCDC splitter per worker. |
-| 4 | [`ingestFile` :395](../cmd/doppel/ingest.go#L395) → [`NewBatch` :161](../internal/store/store.go#L161) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
-| 5 | [`Batch.Add` :168](../internal/store/store.go#L168) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `log.Append` (page cache only) and remember the entry. |
-| 6 | [`Batch.Commit` :197](../internal/store/store.go#L197) | One `log.Sync` for the whole file (data), then [`index.Add` :53](../internal/index/index.go#L53) per entry (pointers). Lost a race → orphan counted. Release the barrier. |
+| 4 | [`ingestFile` :425](../cmd/doppel/ingest.go#L425) → [`NewBatch` :184](../internal/store/store.go#L184) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
+| 5 | [`Batch.Add` :191](../internal/store/store.go#L191) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `log.Append` (page cache only) and remember the entry. |
+| 6 | [`Batch.Commit` :220](../internal/store/store.go#L220) | One `log.Sync` for the whole file (data), then [`index.Add` :53](../internal/index/index.go#L53) per entry (pointers). Lost a race → orphan counted. Release the barrier. |
 | 7 | `ingestFile` | `Check` the file didn't change while read. |
-| 8 | [`Checkpoint` :257](../internal/store/store.go#L257) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :71](../internal/index/index.go#L71). Release, then [`WriteCheckpoint` :119](../internal/index/index.go#L119): `.tmp`, fsync, rename, fsync dir. |
+| 8 | [`Checkpoint` :280](../internal/store/store.go#L280) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :90](../internal/index/index.go#L90). Release, then [`WriteCheckpoint` :138](../internal/index/index.go#L138): `.tmp`, fsync, rename, fsync dir. |
 | 9 | `ingest` | Print files, chunks new vs dup, bytes written, % saved, fsyncs, orphans. |
 | 10 | [`printStages`](../cmd/doppel/ingest.go) | Where worker time went: open, read + chunk, hash, index, append, fsync wait, check, idle (ADR 0011). |
 
 Logging: [`newLogger`](../cmd/doppel/main.go) builds a `slog` logger (text or JSON, `run_id` on every line);
 the store gets it through `store.Options.Logger`. A ticker goroutine logs progress from atomic counters the collector updates.
 
-`doppel verify` ([`verify` :225](../cmd/doppel/main.go#L225)) scans every record, re-hashes it and checks it is indexed.
-[`Store.Get` :241](../internal/store/store.go#L241) does the same check for one chunk.
+`doppel verify` ([`verify` :232](../cmd/doppel/main.go#L232)) scans every record, re-hashes it and checks it is indexed.
+[`Store.Get` :264](../internal/store/store.go#L264) does the same check for one chunk.
 
 ---
 
@@ -190,6 +190,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `cmd/chunkstat/main.go` | `main` | `main`, `run` | Measure whole-file vs chunk dedupe |
 | `cmd/doppel/main.go` | `main` | `main`, `run`, `logFlags`, `addLogFlags`, `newLogger`, `openStore`, `stages`, `stats`, `verify` |
 | `cmd/doppel/ingest.go` | `main` | `job`, `fileResult`, `relPath`, `unchanged`, `ingest`, `phases`, `jobsByIdx`, `printStages`, `ingestFile` | Incremental ingest: skip unchanged files, store the rest, write manifest + snapshot (ADR 0013) |
+| `cmd/doppel/gc.go` | `main` | `forget`, `gc` | Forget snapshots; run mark-and-sweep GC (ADR 0014) |
 | `cmd/doppel/restore.go` | `main` | `snapshots`, `pickSnapshot`, `restore`, `restoreFile` | List snapshots; restore files verified chunk by chunk | Store a folder as deduplicated chunks; inspect and verify the store |
 | `cmd/doppel/prof.go` | `main` | `profFlags`, `addProfFlags`, `start`, `writeProfile`, `runtimeAttrs` | Profilers behind flags, live pprof server, runtime health numbers (ADR 0012) |
 | `cmd/segbench/main.go` | `main` | `main`, `run`, `bench`, `result` | Durable Puts/s, fsyncs, latency at 1–64 writers |
@@ -210,8 +211,10 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `internal/segment/segment.go` | `segment` | `Location`, `Options`, `Recovery`, `Stats`, `Log`, `Open`, `recoverTail`, `startSegment`, `syncDir`, `Append`, `append`, `rotate`, `Sync`, `Put`, `syncTo`, `storeMax`, `Read`, `Scan`, `Close` | Append-only segment log, group commit, recovery |
 | `internal/index/index.go` | `index` | `Entry`, `Index`, `New`, `Get`, `Add`, `Len`, `Entries`, `Checkpoint`, `WriteCheckpoint`, `ReadCheckpoint`, `FromCheckpoint` | Fingerprint → Location map; atomic checkpoint file (ADR 0010) |
 | `internal/store/store.go` | `store` | `Options`, `OpenReport`, `Stats`, `Store`, `Fingerprint`, `Open`, `Batch`, `NewBatch`, `Add`, `Commit`, `Put`, `Get`, `Checkpoint`, `Close` | Dedupe on write: log + index, data before pointer |
+| `internal/store/gc.go` | `store` | `GCOptions`, `GCReport`, `GC`, `hook` | Sweep and crash-safe compaction (ADR 0014) |
+| `internal/store/lock_unix.go`, `lock_other.go` | `store` | `lockDir` | One process per store (`flock`) |
 | `internal/manifest/manifest.go` | `manifest` | `Entry`, `Writer`, `NewWriter`, `Add`, `Close`, `Reader`, `NewReader`, `Next`, `ReadAll` | Sorted binary file list: path, metadata, chunk fingerprints |
-| `internal/snapshot/snapshot.go` | `snapshot` | `Snapshot`, `NewID`, `WriteManifest`, `OpenManifest`, `chunkReader`, `Save`, `List`, `Load`, `Latest` | Manifest in and out of the store; snapshot JSON as commit point |
+| `internal/snapshot/snapshot.go` | `snapshot` | `Snapshot`, `NewID`, `WriteManifest`, `OpenManifest`, `chunkReader`, `Save`, `List`, `Load`, `Latest`, `LiveSet`, `Forget` | Manifest in and out of the store; snapshot JSON as commit point |
 | `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
 | `internal/search/bm25.go` | `search` | `Hit`, `BM25`, `posting`, `NewBM25`, `Search`, `Tokenize` | Keyword search, the retrieval baseline |
 | `internal/evalset/evalset.go` | `evalset` | `Case`, `Load`, `Searcher`, `Result`, `Miss`, `Run` | recall@k and MRR for any search function |
@@ -340,6 +343,16 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestRestoreRejectsPathTraversal` | cmd/doppel restore_test.go | a manifest path ../escape.txt is refused; safe files still restored |
 | `TestReadOnlySessionWritesNoCheckpoint` | store_test.go | reads leave the checkpoint untouched; a write rewrites it |
 | `TestRestoreOnlyNoMatchExplains` | cmd/doppel restore_test.go | -only matching nothing exits 1 and lists the top-level names |
+| `TestSecondOpenIsRefused` | store_test.go | a second Open of a locked store gets ErrLocked; Close releases |
+| `TestSegmentsScanSegmentRemove` | segment_test.go | list, scan one segment, remove; active segment protected; gaps survive reopen |
+| `TestSeal` | segment_test.go | Seal starts a new segment only when the active one has records |
+| `TestDeleteAndReplace` | index_test.go | Delete; Replace only when the old location matches |
+| `TestGCRemovesUnreferencedKeepsLive` | gc_test.go | half the chunks unmarked: freed, unindexed; live ones survive reopen with and without checkpoint |
+| `TestGCDryRunChangesNothing` | gc_test.go | dry run measures, changes nothing |
+| `TestGCRespectsMinGarbage` | gc_test.go | a mostly-live segment is left alone |
+| `TestGCCollectsOrphans` | gc_test.go | an orphan copy of a live chunk is collected; the live copy stays |
+| `TestGCCrashAtEveryStep` | gc_test.go | crash after copy, repoint, checkpoint: reopen finds every live chunk; a second GC finishes |
+| `TestForgetAndGC` | cmd/doppel restore_test.go | forget + gc end to end; latest restores exactly; forgotten snapshot gone; verify passes |
 | `TestLoad` | corpus_test.go | title, lowercased metadata keys, body; non-.md ignored; sorted by ID |
 | `TestLoadRejectsBadFiles` | corpus_test.go | missing title or bad metadata line is an error |
 | `TestLoadRejectsDuplicateIDs` | corpus_test.go | two files with one ID rejected |

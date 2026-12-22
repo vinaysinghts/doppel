@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -29,7 +30,13 @@ import (
 const (
 	logDir   = "log"
 	ckptName = "index.ckpt"
+	lockName = "lock"
 )
+
+// ErrLocked means another process has the store open. Two writers would
+// break every rule in this package (and GC racing an ingest could delete a
+// chunk the ingest just deduped against).
+var ErrLocked = errors.New("store: in use by another doppel process")
 
 // Options configure a Store.
 type Options struct {
@@ -63,6 +70,7 @@ type Store struct {
 	log    *segment.Log
 	idx    *index.Index
 	logger *slog.Logger
+	lock   *os.File // held until Close
 
 	// needCkpt is true when the checkpoint on disk doesn't cover the log:
 	// none was loaded, or records had to be replayed after it.
@@ -84,8 +92,16 @@ func Fingerprint(data []byte) segment.Fingerprint { return sha256.Sum256(data) }
 func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	start := time.Now()
 	var rep OpenReport
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, rep, err
+	}
+	lock, err := lockDir(filepath.Join(dir, lockName))
+	if err != nil {
+		return nil, rep, err
+	}
 	log, rec, err := segment.Open(filepath.Join(dir, logDir), segment.Options{MaxSegmentBytes: opt.MaxSegmentBytes})
 	if err != nil {
+		lock.Close()
 		return nil, rep, err
 	}
 	rep.Log = rec
@@ -93,7 +109,12 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Store{dir: dir, log: log, logger: logger}
+	s := &Store{dir: dir, log: log, logger: logger, lock: lock}
+	fail := func(err error) (*Store, OpenReport, error) {
+		log.Close()
+		lock.Close()
+		return nil, rep, err
+	}
 	logger.Debug("segment log opened", "segments", rec.Segments, "tail_records", rec.TailRecords,
 		"truncated_bytes", rec.TruncatedBytes)
 	if rec.ValidAfterCut > 0 {
@@ -116,8 +137,7 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 		rep.Checkpoint, rep.FromCkpt = "loaded", len(c.Entries)
 		if err := replay(c.Covers); err != nil {
 			if !errors.Is(err, segment.ErrBadPosition) {
-				log.Close()
-				return nil, rep, err
+				return fail(err)
 			}
 			// The log is shorter than the checkpoint claims (e.g. recovery cut
 			// records the checkpoint saw). The checkpoint can't be trusted.
@@ -129,14 +149,12 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	case errors.Is(err, index.ErrBadCheckpoint):
 		rep.Checkpoint = "ignored: " + err.Error()
 	default:
-		log.Close()
-		return nil, rep, err
+		return fail(err)
 	}
 	if s.idx == nil {
 		s.idx = index.New(0)
 		if err := replay(segment.Position{}); err != nil {
-			log.Close()
-			return nil, rep, err
+			return fail(err)
 		}
 	}
 	rep.Entries = s.idx.Len()
@@ -266,6 +284,15 @@ func (s *Store) Checkpoint() (int, error) {
 	covers := s.log.End()
 	entries := s.idx.Entries()
 	s.barrier.Unlock() // sorting and writing happen without blocking writers
+	return s.writeCheckpoint(covers, entries, t0, waited)
+}
+
+// checkpointHeld is Checkpoint for a caller already holding the barrier (GC).
+func (s *Store) checkpointHeld() (int, error) {
+	return s.writeCheckpoint(s.log.End(), s.idx.Entries(), time.Now(), 0)
+}
+
+func (s *Store) writeCheckpoint(covers segment.Position, entries []index.Entry, t0 time.Time, waited time.Duration) (int, error) {
 	err := index.WriteCheckpoint(filepath.Join(s.dir, ckptName), index.Checkpoint{Covers: covers, Entries: entries})
 	if err != nil {
 		s.logger.Error("checkpoint failed", "err", err)
@@ -305,5 +332,6 @@ func (s *Store) Close() error {
 	if cerr := s.log.Close(); err == nil {
 		err = cerr
 	}
+	s.lock.Close() // releases the flock
 	return err
 }

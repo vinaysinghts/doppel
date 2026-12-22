@@ -139,3 +139,26 @@ func BenchmarkMemoryPerEntry(b *testing.B) {
 		runtime.KeepAlive(ix)
 	}
 }
+
+func TestDeleteAndReplace(t *testing.T) {
+	ix := New(0)
+	a := segment.Location{Segment: 1, Offset: 0, Length: 5}
+	b := segment.Location{Segment: 9, Offset: 44, Length: 5}
+	ix.Add(fp(1), a)
+	if ix.Replace(fp(1), b, a) {
+		t.Fatal("Replace succeeded with the wrong old location")
+	}
+	if !ix.Replace(fp(1), a, b) {
+		t.Fatal("Replace failed with the right old location")
+	}
+	if got, _ := ix.Get(fp(1)); got != b {
+		t.Fatalf("after Replace: %+v", got)
+	}
+	if ix.Replace(fp(2), a, b) {
+		t.Fatal("Replace of an absent fingerprint succeeded")
+	}
+	ix.Delete(fp(1))
+	if _, ok := ix.Get(fp(1)); ok || ix.Len() != 0 {
+		t.Fatal("Delete left the entry")
+	}
+}

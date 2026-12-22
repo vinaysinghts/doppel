@@ -1,0 +1,122 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/vinaysinghts/doppel/internal/snapshot"
+	"github.com/vinaysinghts/doppel/internal/store"
+	"github.com/vinaysinghts/doppel/internal/units"
+)
+
+// forget deletes snapshot files; their data stays until gc.
+func forget(args []string, stdout, stderr io.Writer) int {
+	fl := flag.NewFlagSet("forget", flag.ContinueOnError)
+	fl.SetOutput(stderr)
+	dir := fl.String("store", "", "store folder")
+	id := fl.String("snapshot", "", "forget this snapshot")
+	keep := fl.Int("keep-last", 0, "forget all but the newest N snapshots of each root")
+	dry := fl.Bool("dry-run", false, "show what would be forgotten")
+	if err := fl.Parse(args); err != nil || *dir == "" || (*id == "") == (*keep <= 0) {
+		fmt.Fprintln(stderr, "usage: doppel forget -store DIR (-snapshot ID | -keep-last N) [-dry-run]")
+		return 2
+	}
+	all, err := snapshot.List(*dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: %v\n", err)
+		return 1
+	}
+	var ids []string
+	if *id != "" {
+		ids = []string{*id}
+	} else {
+		seen := map[string]int{} // per root, newest first
+		for i := len(all) - 1; i >= 0; i-- {
+			seen[all[i].Root]++
+			if seen[all[i].Root] > *keep {
+				ids = append(ids, all[i].ID)
+			}
+		}
+	}
+	for _, x := range ids {
+		fmt.Fprintf(stdout, "forget %s\n", x)
+	}
+	if *dry || len(ids) == 0 {
+		fmt.Fprintf(stdout, "%d snapshots would be forgotten\n", len(ids))
+		return 0
+	}
+	if err := snapshot.Forget(*dir, ids); err != nil {
+		fmt.Fprintf(stderr, "doppel: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "forgot %d snapshots; run doppel gc to free their space\n", len(ids))
+	return 0
+}
+
+func gc(args []string, stdout, stderr io.Writer) int {
+	fl := flag.NewFlagSet("gc", flag.ContinueOnError)
+	fl.SetOutput(stderr)
+	dir := fl.String("store", "", "store folder")
+	minGarbage := fl.Float64("min-garbage", 0.2, "compact a segment when at least this share of it is garbage")
+	dry := fl.Bool("dry-run", false, "measure garbage, change nothing")
+	lf := addLogFlags(fl)
+	pf := addProfFlags(fl)
+	if err := fl.Parse(args); err != nil || *dir == "" || *minGarbage < 0 || *minGarbage > 1 {
+		fmt.Fprintln(stderr, "usage: doppel gc -store DIR [-min-garbage 0.2] [-dry-run]")
+		return 2
+	}
+	logger, closeLog, err := lf.newLogger(stderr, "gc")
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: %v\n", err)
+		return 2
+	}
+	defer closeLog()
+	stopProf, err := pf.start(logger)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: profiling: %v\n", err)
+		return 2
+	}
+	defer stopProf()
+
+	s, err := openStore(*dir, logger, stdout)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: %v\n", err)
+		return 1
+	}
+	defer s.Close()
+
+	t0 := time.Now()
+	live, nsnap, err := snapshot.LiveSet(s, *dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: mark failed, nothing deleted: %v\n", err)
+		return 1
+	}
+	mark := time.Since(t0)
+	rep, err := s.GC(live, store.GCOptions{MinGarbage: *minGarbage, DryRun: *dry})
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: gc: %v\n", err)
+		return 1
+	}
+	verb := "freed"
+	if *dry {
+		verb = "would free"
+	}
+	total := rep.LiveBytes + rep.GarbageBytes
+	pct := 0.0
+	if total > 0 {
+		pct = 100 * float64(rep.GarbageBytes) / float64(total)
+	}
+	fmt.Fprintf(stdout, "mark: %d snapshots reference %d chunks (%s)\n", nsnap, rep.LiveChunks, mark.Round(time.Millisecond))
+	fmt.Fprintf(stdout, "segments: %d, %s live, %s garbage (%.1f%%)\n",
+		rep.Segments, units.Bytes(rep.LiveBytes), units.Bytes(rep.GarbageBytes), pct)
+	fmt.Fprintf(stdout, "compacted %d segments: copied %s live, %s %s\n",
+		rep.Compacted, units.Bytes(rep.CopiedBytes), verb, units.Bytes(rep.FreedBytes-rep.CopiedBytes))
+	fmt.Fprintf(stdout, "index entries dropped (no snapshot uses them): %d\n", rep.IndexDropped)
+	if rep.MissingChunks > 0 {
+		fmt.Fprintf(stdout, "WARNING: snapshots reference %d chunks the store doesn't have; run doppel verify\n", rep.MissingChunks)
+	}
+	fmt.Fprintf(stdout, "took %s\n", (mark + rep.Took).Round(time.Millisecond))
+	return 0
+}

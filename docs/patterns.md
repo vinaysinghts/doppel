@@ -12,6 +12,7 @@ changes a pattern.
 | 3 | Structured logging, correlation ID (run_id), injected logger, stdout/stderr split, time accounting per stage (with idle), cheap-when-off logging |
 | 3 | Profiling behind flags (CPU, heap, block, mutex, trace, live pprof), profile paths logged with run_id, runtime health in progress logs |
 | 3 | Content-addressed metadata (manifest stored as chunks), commit-point file, incremental scan by metadata, untrusted-input restore (IsLocal, verify, temp + rename) |
+| 3 | Mark and sweep, abort on incomplete mark, compaction with threshold, copy-then-delete ordering, compare-and-swap repoint, advisory file lock, crash injection per step |
 | AI-1 | Eval-driven development, baseline first, inverted index, test-data integrity test |
 | 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
@@ -289,6 +290,26 @@ changes a pattern.
 - **Why:** a damaged or hostile manifest must not write outside the target
   (path traversal), and a half-restored file must never look complete.
 
+### Mark and sweep (and abort on an incomplete mark)
+- **Where:** `snapshot.LiveSet` (mark), `store.GC` (sweep)
+  ([ADR 0014](decisions/0014-garbage-collection.md)).
+- **Why:** no per-chunk counters to keep consistent through crashes. If any
+  snapshot can't be read, GC stops: when unsure, delete nothing.
+
+### Copy, then delete (compaction order)
+- **Where:** `store.GC` steps 1–5.
+- **Why:** live data is durable in its new place and the index and checkpoint
+  point there before the old file goes. A crash leaves duplicates, never holes.
+
+### Compaction threshold
+- **Where:** `-min-garbage` (20%).
+- **Why:** rewriting a mostly-live segment costs more writes than it frees.
+  Measured: freeing 21.7 MiB cost 86.2 MiB of copying (write amplification).
+
+### Advisory file lock
+- **Where:** `store/lock_unix.go` (`flock`).
+- **Why:** one process per store; the kernel releases it if the process dies.
+
 ### Point-in-time recovery
 - **Where:** `Log.recoverTail`: keep records up to the first bad one;
   save and report anything valid after it; `Strict` refuses instead.
@@ -343,6 +364,11 @@ changes a pattern.
 ---
 
 ## Testing patterns
+
+### Crash injection per step
+- **Where:** `TestGCCrashAtEveryStep` with the `gcHook` test seam.
+- **Why:** a multi-step delete is only safe if every prefix of it is safe;
+  test each prefix, reopen, and check every live chunk.
 
 ### Crash-injection test (real process kill)
 - **Where:** `TestCrashKeepsAcknowledgedRecords`: re-runs the test binary as

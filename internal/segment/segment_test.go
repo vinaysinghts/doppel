@@ -471,3 +471,76 @@ func TestScanFromReplaysOnlyTheTail(t *testing.T) {
 		}
 	}
 }
+
+func TestSegmentsScanSegmentRemove(t *testing.T) {
+	dir := t.TempDir()
+	l, _ := mustOpen(t, dir, Options{MaxSegmentBytes: 8 << 10})
+	var locs []Location
+	for i := 0; i < 40; i++ {
+		loc, _ := l.Put(fpOf(payload(i)), payload(i))
+		locs = append(locs, loc)
+	}
+	segs, err := l.Segments()
+	if err != nil || len(segs) < 3 || !segs[len(segs)-1].Active || segs[0].Active {
+		t.Fatalf("Segments = %+v, %v", segs, err)
+	}
+	first := segs[0].ID
+	n := 0
+	if err := l.ScanSegment(first, func(loc Location, _ Fingerprint) error {
+		if loc.Segment != first {
+			t.Fatalf("record from segment %d", loc.Segment)
+		}
+		n++
+		return nil
+	}); err != nil || n == 0 {
+		t.Fatalf("ScanSegment: %d records, %v", n, err)
+	}
+	if err := l.ScanSegment(segs[len(segs)-1].ID, func(Location, Fingerprint) error { return nil }); err == nil {
+		t.Fatal("ScanSegment of the active segment allowed")
+	}
+	if err := l.Remove(segs[len(segs)-1].ID); err == nil {
+		t.Fatal("Remove of the active segment allowed")
+	}
+	if err := l.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, segName(first))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("segment file still there")
+	}
+	if _, _, err := l.Read(locs[0]); err == nil {
+		t.Fatal("Read from a removed segment succeeded")
+	}
+	l.Close()
+
+	// A gap in segment numbers must not confuse Open or Scan.
+	l, rec := mustOpen(t, dir, Options{MaxSegmentBytes: 8 << 10})
+	defer l.Close()
+	if rec.Segments != len(segs)-1 {
+		t.Fatalf("reopen found %d segments, want %d", rec.Segments, len(segs)-1)
+	}
+	got := scanAll(t, l)
+	if len(got) != 40-n {
+		t.Fatalf("Scan after removal: %d records, want %d", len(got), 40-n)
+	}
+	checkRead(t, l, locs[39], 39)
+}
+
+func TestSeal(t *testing.T) {
+	l, _ := mustOpen(t, t.TempDir(), Options{})
+	defer l.Close()
+	if err := l.Seal(); err != nil { // empty: nothing to do
+		t.Fatal(err)
+	}
+	if segs, _ := l.Segments(); len(segs) != 1 {
+		t.Fatalf("sealing an empty segment made %d segments", len(segs))
+	}
+	loc, _ := l.Put(fpOf(payload(1)), payload(1))
+	if err := l.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	segs, _ := l.Segments()
+	if len(segs) != 2 || segs[0].Active || !segs[1].Active || segs[1].Size != 0 {
+		t.Fatalf("after Seal: %+v", segs)
+	}
+	checkRead(t, l, loc, 1)
+}

@@ -3,6 +3,8 @@
 //	doppel ingest    -store DIR [-workers N] [-full] PATH
 //	doppel restore   -store DIR [-snapshot ID] [-only PREFIX] -to DEST
 //	doppel snapshots -store DIR
+//	doppel forget    -store DIR (-snapshot ID | -keep-last N)
+//	doppel gc        -store DIR [-min-garbage 0.2] [-dry-run]
 //	doppel stats     -store DIR
 //	doppel verify    -store DIR
 //
@@ -32,6 +34,7 @@ import (
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/segment"
+	"github.com/vinaysinghts/doppel/internal/snapshot"
 	"github.com/vinaysinghts/doppel/internal/store"
 	"github.com/vinaysinghts/doppel/internal/units"
 )
@@ -44,7 +47,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|stats|verify -store DIR [flags]")
+		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|forget|gc|stats|verify -store DIR [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -58,6 +61,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return restore(ctx, args[1:], stdout, stderr)
 	case "snapshots":
 		return snapshots(args[1:], stdout, stderr)
+	case "forget":
+		return forget(args[1:], stdout, stderr)
+	case "gc":
+		return gc(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "doppel: unknown command %q\n", args[0])
 		return 2
@@ -251,7 +258,10 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	defer s.Close()
 	start := time.Now()
-	var records, bad, unindexed int
+
+	// 1. Every record is intact: CRC and a fresh hash of its data.
+	var records, bad, garbage int
+	locs := map[segment.Location]bool{}
 	err = s.Scan(func(loc segment.Location, fp segment.Fingerprint) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -264,9 +274,9 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "BAD record at segment %d offset %d\n", loc.Segment, loc.Offset)
 			return nil
 		}
-		if _, ok := s.Lookup(fp); !ok {
-			unindexed++ // data with no pointer: must never happen after Open
-			logger.Error("record not in index", "segment", loc.Segment, "offset", loc.Offset)
+		locs[loc] = true
+		if cur, ok := s.Lookup(fp); !ok || cur != loc {
+			garbage++ // unreferenced or an orphan copy: GC's job, not damage
 		}
 		return nil
 	})
@@ -274,10 +284,24 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "verified %d records in %s: %d bad, %d not in the index\n",
-		records, time.Since(start).Round(time.Millisecond), bad, unindexed)
-	logger.Info("verify finished", "records", records, "bad", bad, "unindexed", unindexed)
-	if bad > 0 || unindexed > 0 {
+
+	// 2. Every snapshot is restorable: its manifest reads back and every chunk
+	// it lists is indexed at a record that exists.
+	live, nsnap, err := snapshot.LiveSet(s, *dir)
+	if err != nil {
+		fmt.Fprintf(stdout, "BAD snapshot: %v\n", err)
+		return 1
+	}
+	var missing int
+	for fp := range live {
+		if loc, ok := s.Lookup(fp); !ok || !locs[loc] {
+			missing++
+		}
+	}
+	fmt.Fprintf(stdout, "verified %d records in %s: %d bad; %d snapshots need %d chunks, %d missing; %d garbage records (run doppel gc)\n",
+		records, time.Since(start).Round(time.Millisecond), bad, nsnap, len(live), missing, garbage)
+	logger.Info("verify finished", "records", records, "bad", bad, "snapshots", nsnap, "missing", missing, "garbage", garbage)
+	if bad > 0 || missing > 0 {
 		return 1
 	}
 	return 0
