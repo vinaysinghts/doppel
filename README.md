@@ -36,6 +36,10 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
 
   ![The doppel web UI during a backup](docs/ui.png)
 
+- Monitoring: `doppel serve` reports Prometheus metrics at `/metrics`.
+  [`deploy/monitoring`](deploy/monitoring) starts Prometheus with tested alert
+  rules and a Grafana dashboard
+  ([ADR 0017](docs/decisions/0017-prometheus-metrics.md)).
 - `cmd/triage` searches past incidents and runbooks, and measures search
   quality on an eval set: the retrieval half of the AI failure-triage
   assistant ([ADR 0008](docs/decisions/0008-triage-assistant-retrieval.md)).
@@ -60,6 +64,9 @@ go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 ```bash
 go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents   # writes real data
 go run ./cmd/doppel serve -store ~/doppel-store     # then open http://127.0.0.1:7420
+curl -s http://127.0.0.1:7420/metrics | grep ^doppel      # while serve runs
+go run ./cmd/doppel serve -store ~/doppel-store -metrics-addr 127.0.0.1:7421   # for the next line, on a Mac
+docker compose -f deploy/monitoring/compose.yml up -d     # Grafana on http://127.0.0.1:3000
 go run ./cmd/doppel verify -store ~/doppel-store
 go run ./cmd/doppel snapshots -store ~/doppel-store
 go run ./cmd/doppel restore -store ~/doppel-store -to ~/restored     # latest snapshot

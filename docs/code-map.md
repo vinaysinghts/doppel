@@ -192,6 +192,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `cmd/doppel/ingest.go` | `main` | `job`, `fileResult`, `relPath`, `unchanged`, `ingest`, `phases`, `jobsByIdx`, `printStages`, `ingestFile` | Incremental ingest: skip unchanged files, store the rest, write manifest + snapshot (ADR 0013) |
 | `cmd/doppel/gc.go` | `main` | `forget`, `gc` | Forget snapshots; run mark-and-sweep GC (ADR 0014) |
 | `cmd/doppel/serve.go` | `main` | `serve`, `guard`, `newHandler`, `events`, `runRequest.spec`, `cleanPath`, `inside`, `readState`, `listFolders` | HTTP API and web UI (ADR 0016) |
+| `cmd/doppel/metrics.go` | `main` | `newServerMetrics`, `JobProgress`, `JobFinished`, `collectStores`, `collectRuntime`, `handler`, `measure` | What doppel reports to Prometheus (ADR 0017) |
 | `cmd/doppel/web/` | | `index.html`, `style.css`, `app.js` | The page: sections, dialogs, job details, chunk animation |
 | `cmd/doppel/restore.go` | `main` | `snapshots`, `pickSnapshot`, `restore`, `restoreFile` | List snapshots; restore files verified chunk by chunk | Store a folder as deduplicated chunks; inspect and verify the store |
 | `cmd/doppel/prof.go` | `main` | `profFlags`, `addProfFlags`, `start`, `writeProfile`, `runtimeAttrs` | Profilers behind flags, live pprof server, runtime health numbers (ADR 0012) |
@@ -215,7 +216,8 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `internal/store/store.go` | `store` | `Options`, `OpenReport`, `Stats`, `Store`, `Fingerprint`, `Open`, `Batch`, `NewBatch`, `Add`, `Commit`, `Put`, `Get`, `Checkpoint`, `Close` | Dedupe on write: log + index, data before pointer |
 | `internal/store/gc.go` | `store` | `GCOptions`, `GCReport`, `GC`, `hook` | Sweep and crash-safe compaction (ADR 0014) |
 | `internal/store/lock_unix.go`, `lock_other.go` | `store` | `lockDir` | One process per store (`flock`) |
-| `internal/jobs/jobs.go` | `jobs` | `Spec`, `Run`, `Manager`, `Submit`, `dispatch`, `run`, `line`, `Cancel`, `Close`, `Subscribe` | Queue per store, progress from logs, history |
+| `internal/jobs/jobs.go` | `jobs` | `Spec`, `Run`, `Manager`, `Submit`, `dispatch`, `run`, `line`, `Cancel`, `Close`, `Subscribe`, `Observe` | Queue per store, progress from logs, history |
+| `internal/metrics/metrics.go` | `metrics` | `Registry`, `Counter`, `Histogram`, `Set.Gauge`, `Collect`, `Write` | Counters, histograms and the Prometheus text format |
 | `internal/manifest/manifest.go` | `manifest` | `Entry`, `Writer`, `NewWriter`, `Add`, `Close`, `Reader`, `NewReader`, `Next`, `ReadAll` | Sorted binary file list: path, metadata, chunk fingerprints |
 | `internal/snapshot/snapshot.go` | `snapshot` | `Snapshot`, `NewID`, `WriteManifest`, `OpenManifest`, `chunkReader`, `Save`, `List`, `Load`, `Latest`, `LiveSet`, `Forget` | Manifest in and out of the store; snapshot JSON as commit point |
 | `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
@@ -360,6 +362,12 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestUIKeepsOtherSitesOut` | serve_test.go | no header, foreign Host, CORS preflight, non-loopback address all refused |
 | `TestUIEventStream` | serve_test.go | a job's events reach the browser |
 | `TestServeStopsCleanly` | serve_test.go | Ctrl-C ends the server |
+| `TestMetricsFollowRealJobs` | cmd/doppel metrics_test.go | counters equal the jobs' own results; zero before the first event; a missing store is "down", not 0; no job ID in a label |
+| `TestMetricsAddressServesOnlyMetrics` | cmd/doppel metrics_test.go | the extra port offers nothing but /metrics |
+| `TestTextFormat` | internal/metrics metrics_test.go | exact output, inclusive and cumulative buckets |
+| `TestHostileLabelValues` | internal/metrics metrics_test.go | quotes, newlines and bad UTF-8 in a folder name can't break the scrape |
+| `alerts_test.yml` | deploy/monitoring/prometheus | when each main alert fires, and when it must not (run by promtool) |
+| `check.sh`, `render.js` | deploy/monitoring | real Prometheus and Grafana against a live doppel |
 | `TestSecondOpenIsRefused` | store_test.go | a second Open of a locked store gets ErrLocked; Close releases |
 | `TestSegmentsScanSegmentRemove` | segment_test.go | list, scan one segment, remove; active segment protected; gaps survive reopen |
 | `TestSeal` | segment_test.go | Seal starts a new segment only when the active one has records |

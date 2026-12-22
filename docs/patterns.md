@@ -531,6 +531,34 @@ changes a pattern.
 
 ---
 
+## Monitoring patterns
+
+### Observer
+- **Where:** `jobs.Observer`, `store.Options.ObserveFsync`.
+- **Why:** the job queue and the store announce what happened without knowing
+  that Prometheus exists. Dependencies point from the program to the library.
+
+### Collect on demand
+- **Where:** `Registry.Collect`, `collectStores`.
+- **Why:** values that already exist on disk are read when asked. A copy
+  updated on every change would drift and be lost at restart.
+
+### Decorator (middleware)
+- **Where:** `measure(guard(mux))` in `cmd/doppel/serve.go`.
+- **Why:** counting and access checks wrap every route once, instead of being
+  repeated in each. `statusWriter.Unwrap` keeps flushing working for streams.
+
+### Alert on symptoms
+- **Where:** `BackupTooOld` in `alerts.yml`.
+- **Why:** "no recent backup" covers every cause, including ones nobody
+  thought of. A list of causes covers only the listed ones.
+
+### Bounded labels
+- **Where:** `r.Pattern` as the route label; no run ID in any metric.
+- **Why:** each new label value is a new series. IDs belong in logs.
+
+---
+
 ## Process patterns
 
 ### Architecture decision records (ADRs)

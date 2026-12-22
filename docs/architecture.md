@@ -474,6 +474,25 @@ flowchart LR
 
 ---
 
+## 15. Metrics
+
+[ADR 0017](decisions/0017-prometheus-metrics.md).
+
+```mermaid
+flowchart LR
+    job["running job"] -- "JobProgress, JobFinished" --> ev["counters, histograms<br/>(in memory)"]
+    fs["Batch.Commit"] -- "ObserveFsync" --> ev
+    req["HTTP requests"] -- "measure" --> ev
+    ev --> reg["metrics.Registry"]
+    disk[("store on disk:<br/>segments, snapshots")] -- "read at scrape time" --> reg
+    reg --> ui["127.0.0.1:7420/metrics<br/>(guarded, loopback names)"]
+    reg --> ext["-metrics-addr<br/>(only /metrics)"]
+    ext -- "pull every 10 s" --> prom["Prometheus<br/>alert rules"]
+    prom -- "PromQL" --> graf["Grafana dashboard"]
+```
+
+---
+
 ## Open questions (shown nowhere above yet)
 
 - **APFS clones and reflinks** appear as duplicates but share blocks, so deleting one may free little. (Hardlinks: solved in week 2, [ADR 0003](decisions/0003-exclude-hardlinks.md).)
