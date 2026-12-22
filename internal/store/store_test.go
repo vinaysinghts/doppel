@@ -207,7 +207,7 @@ func TestConcurrentBatches(t *testing.T) {
 	if st.Entries != distinct {
 		t.Fatalf("%d index entries, want %d", st.Entries, distinct)
 	}
-	if st.Log.Appends != int64(distinct)+st.Orphans {
+	if st.Orphans != 0 || st.Log.Appends != int64(distinct) {
 		t.Fatalf("appends %d != distinct %d + orphans %d", st.Log.Appends, distinct, st.Orphans)
 	}
 	t.Logf("%d writers x %d chunks: %d appends, %d orphans", writers, distinct, st.Log.Appends, st.Orphans)

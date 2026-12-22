@@ -44,7 +44,7 @@ it, a record appended before the checkpoint position but indexed after the copy
 would be in neither the checkpoint nor the replay: **lost from the index**.
 Sorting and writing the file happen after the lock is released.
 
-### 6. Concurrent duplicates become orphans
+### 6. Concurrent duplicates become orphans (replaced by ADR 0015)
 Two workers storing the same new chunk at once both miss the index and both
 append. The first to commit wins the index entry; the other record is an
 **orphan**, valid data that nothing points at, counted and left for GC. The
@@ -97,8 +97,8 @@ lock on every chunk. At 0.5% extra writes (below) it isn't worth it yet.
   "stuck" is uninterruptible wait, mostly inside F_FULLFSYNC.
 
 **Update (23 Dec 2026):** GC on this store could reclaim only 113.7 of
-598.1 MiB of orphans economically (ADR 0014). Decision 6 is to be replaced by
-an in-flight table.
+598.1 MiB of orphans economically (ADR 0014). Decision 6 is replaced by the
+in-flight table in ADR 0015.
 
 ## Known limits
 - Whole index in RAM (see the numbers above).

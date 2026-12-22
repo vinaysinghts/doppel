@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 3 | In-flight table: concurrent writers share one record per new chunk, no waiting (`store.claim`, ADR 0015) |
 | 3 | Garbage collection: mark (every snapshot) and sweep, crash-safe segment compaction, store lock (`flock`), `doppel forget` and `gc`; verify checks restorability (ADR 0014) |
 | 3 | Backups: manifests stored as chunks (`internal/manifest`), snapshot file as commit point (`internal/snapshot`), incremental ingest skips unchanged files, `doppel restore` and `snapshots` (ADR 0013) |
 | 3 | Profiling: `-cpuprofile -memprofile -blockprofile -mutexprofile -trace -pprof-addr` on every `doppel` command, logged; runtime health in progress logs (ADR 0012) |
@@ -380,9 +381,11 @@ flowchart LR
     cdc --> add["Batch.Add<br/>SHA-256"]
     add --> q{"in index or<br/>in this batch?"}
     q -- yes --> dup["count as dup,<br/>write nothing"]
-    q -- no --> app["log.Append<br/>(page cache)"]
+    q -- no --> cl{"in flight in<br/>another batch?<br/>(claim, one lock)"}
+    cl -- "yes: reuse its location" --> commit
+    cl -- no --> app["log.Append + register<br/>(page cache)"]
     app --> commit["Batch.Commit:<br/>1 fsync per file"]
-    commit --> idx["index.Add<br/>first copy wins;<br/>loser = orphan"]
+    commit --> idx["index.Add<br/>then unregister"]
 ```
 
 ```mermaid

@@ -346,7 +346,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "written: %s new data, %.1f%% of what was read was already stored\n",
 			units.Bytes(total.newBytes), 100*(1-float64(total.newBytes)/float64(total.bytes)))
 	}
-	fmt.Fprintf(stdout, "fsyncs:  %d, orphans: %d, store now holds %d chunks\n", st.Log.Syncs, st.Orphans, st.Entries)
+	fmt.Fprintf(stdout, "fsyncs:  %d, orphans: %d, duplicate writes avoided in flight: %d, store now holds %d chunks\n", st.Log.Syncs, st.Orphans, st.Shared, st.Entries)
 	if changed > 0 {
 		fmt.Fprintf(stdout, "changed during ingest (left out of the snapshot): %d files\n", changed)
 	}
@@ -362,7 +362,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	logger.Info("ingest finished", append([]any{"files", len(walk.Files), "read", files, "skipped", skipped,
 		"bytes_read", total.bytes, "new_bytes", total.newBytes, "new_chunks", total.newChunks,
-		"orphans", st.Orphans, "fsyncs", st.Log.Syncs, "snapshot", snap.ID, "errors", len(errs),
+		"orphans", st.Orphans, "shared_in_flight", st.Shared, "fsyncs", st.Log.Syncs, "snapshot", snap.ID, "errors", len(errs),
 		"took", wall.Round(time.Millisecond), "open_store", ph.open.Round(time.Millisecond),
 		"load_previous", ph.prev.Round(time.Millisecond), "walk", ph.walk.Round(time.Millisecond),
 		"read_files", ph.read.Round(time.Millisecond), "write_snapshot", ph.snapshot.Round(time.Millisecond),

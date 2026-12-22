@@ -164,13 +164,13 @@ goroutines and reads [`Stats` :620](../internal/segment/segment.go#L620) for the
 | # | Where | What happens |
 | --- | --- | --- |
 | 1 | [`ingest` :75](../cmd/doppel/ingest.go#L75) | Parse flags, validate FastCDC params (default 4/16/128 KiB). |
-| 2 | [`openStore` :120](../cmd/doppel/main.go#L120) → [`store.Open` :95](../internal/store/store.go#L95) | Open the segment log (torn tail cut). [`ReadCheckpoint` :193](../internal/index/index.go#L193): valid → [`FromCheckpoint` :241](../internal/index/index.go#L241) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
+| 2 | [`openStore` :120](../cmd/doppel/main.go#L120) → [`store.Open` :105](../internal/store/store.go#L105) | Open the segment log (torn tail cut). [`ReadCheckpoint` :193](../internal/index/index.go#L193): valid → [`FromCheckpoint` :241](../internal/index/index.go#L241) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
 | 3 | `ingest` | `scan.Walk`, then `pool.Run`: one FastCDC splitter per worker. |
-| 4 | [`ingestFile` :425](../cmd/doppel/ingest.go#L425) → [`NewBatch` :187](../internal/store/store.go#L187) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
-| 5 | [`Batch.Add` :194](../internal/store/store.go#L194) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `log.Append` (page cache only) and remember the entry. |
-| 6 | [`Batch.Commit` :223](../internal/store/store.go#L223) | One `log.Sync` for the whole file (data), then [`index.Add` :53](../internal/index/index.go#L53) per entry (pointers). Lost a race → orphan counted. Release the barrier. |
+| 4 | [`ingestFile` :425](../cmd/doppel/ingest.go#L425) → [`NewBatch` :199](../internal/store/store.go#L199) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
+| 5 | [`Batch.Add` :206](../internal/store/store.go#L206) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `claim`: reuse the record if another batch is writing it, or `log.Append` (page cache only) and register it (ADR 0015). |
+| 6 | [`Batch.Commit` :275](../internal/store/store.go#L275) | One `log.Sync` for the whole file (data), then [`index.Add` :53](../internal/index/index.go#L53) per entry (pointers). Then remove them from the in-flight table. Release the barrier. |
 | 7 | `ingestFile` | `Check` the file didn't change while read. |
-| 8 | [`Checkpoint` :283](../internal/store/store.go#L283) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :90](../internal/index/index.go#L90). Release, then [`WriteCheckpoint` :138](../internal/index/index.go#L138): `.tmp`, fsync, rename, fsync dir. |
+| 8 | [`Checkpoint` :344](../internal/store/store.go#L344) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :90](../internal/index/index.go#L90). Release, then [`WriteCheckpoint` :138](../internal/index/index.go#L138): `.tmp`, fsync, rename, fsync dir. |
 | 9 | `ingest` | Print files, chunks new vs dup, bytes written, % saved, fsyncs, orphans. |
 | 10 | [`printStages`](../cmd/doppel/ingest.go) | Where worker time went: open, read + chunk, hash, index, append, fsync wait, check, idle (ADR 0011). |
 
@@ -178,7 +178,7 @@ Logging: [`newLogger`](../cmd/doppel/main.go) builds a `slog` logger (text or JS
 the store gets it through `store.Options.Logger`. A ticker goroutine logs progress from atomic counters the collector updates.
 
 `doppel verify` ([`verify` :232](../cmd/doppel/main.go#L232)) scans every record, re-hashes it and checks it is indexed.
-[`Store.Get` :267](../internal/store/store.go#L267) does the same check for one chunk.
+[`Store.Get` :328](../internal/store/store.go#L328) does the same check for one chunk.
 
 ---
 
@@ -320,7 +320,7 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestCheckpointThenReplayOnlyTheTail` | store_test.go | 300 from checkpoint + 20 replayed after a crash |
 | `TestDamagedCheckpointFallsBackToFullRebuild` | store_test.go | bad checkpoint ignored, full replay |
 | `TestCheckpointAheadOfLogIsIgnored` | store_test.go | checkpoint claiming lost log isn't trusted |
-| `TestConcurrentBatches` | store_test.go | 16 writers, overlapping data, racing checkpoint: each chunk indexed once, appends = distinct + orphans |
+| `TestConcurrentBatches` | store_test.go | 16 writers, overlapping data, racing checkpoint: each chunk written and indexed exactly once |
 | `TestGetDetectsWrongData` | store_test.go | a pointer to the wrong record is caught by re-hashing |
 | `TestIngestJSONLogsTraceTheRun` | cmd/doppel main_test.go | every log line is JSON with one run_id; start → file → batch → checkpoint → finish all logged; report has the stage table |
 | `TestIngestRejectsBadLogFlags` | cmd/doppel main_test.go | bad -log-level / -log-format exit 2 |
@@ -343,6 +343,8 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestRestoreRejectsPathTraversal` | cmd/doppel restore_test.go | a manifest path ../escape.txt is refused; safe files still restored |
 | `TestReadOnlySessionWritesNoCheckpoint` | store_test.go | reads leave the checkpoint untouched; a write rewrites it |
 | `TestRestoreOnlyNoMatchExplains` | cmd/doppel restore_test.go | -only matching nothing exits 1 and lists the top-level names |
+| `TestCrossedBatchesDoNotDeadlock` | inflight_test.go | A needs B's chunk and B needs A's: both commit, each chunk written once |
+| `TestSharerMakesTheRecordDurableItself` | inflight_test.go | a batch sharing another's record fsyncs before success, even if the owner never commits |
 | `TestSecondOpenIsRefused` | store_test.go | a second Open of a locked store gets ErrLocked; Close releases |
 | `TestSegmentsScanSegmentRemove` | segment_test.go | list, scan one segment, remove; active segment protected; gaps survive reopen |
 | `TestSeal` | segment_test.go | Seal starts a new segment only when the active one has records |

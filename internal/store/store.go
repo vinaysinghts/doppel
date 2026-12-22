@@ -61,6 +61,7 @@ type OpenReport struct {
 type Stats struct {
 	Entries int
 	Log     segment.Stats
+	Shared  int64 // duplicate writes avoided: chunk was in flight in another batch
 	Orphans int64 // records written but beaten to the index by an identical chunk
 }
 
@@ -84,7 +85,16 @@ type Store struct {
 	// position yet missing from its entries.
 	barrier sync.RWMutex
 
-	orphans atomic.Int64
+	// inflight holds chunks appended to the log but not yet indexed, so a
+	// second batch meeting the same new chunk reuses the record instead of
+	// writing a copy (ADR 0015). The lock covers "look up, else append and
+	// register" as one step; it is never held across an fsync, and no batch
+	// ever waits for another batch, so there is nothing to deadlock on.
+	inflightMu sync.Mutex
+	inflight   map[segment.Fingerprint]segment.Location
+
+	orphans atomic.Int64 // should stay 0; kept as an alarm
+	shared  atomic.Int64
 }
 
 // Fingerprint is the store's chunk hash: SHA-256, fixed for the life of a
@@ -112,7 +122,8 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	s := &Store{dir: dir, log: log, logger: logger, lock: lock}
+	s := &Store{dir: dir, log: log, logger: logger, lock: lock,
+		inflight: map[segment.Fingerprint]segment.Location{}}
 	fail := func(err error) (*Store, OpenReport, error) {
 		log.Close()
 		lock.Close()
@@ -178,6 +189,7 @@ type Batch struct {
 	Chunks, New, Dups int
 	NewBytes          int64
 	Orphans           int
+	Shared            int // chunks another batch was writing at the same moment
 
 	// Where the batch's time went, for tracing. Add and Commit fill these.
 	HashTime, IndexTime, AppendTime, SyncTime time.Duration
@@ -205,16 +217,56 @@ func (b *Batch) Add(data []byte) (segment.Fingerprint, bool, error) {
 		b.Dups++
 		return fp, true, nil
 	}
-	loc, err := b.s.log.Append(fp, data)
+	loc, state, err := b.s.claim(fp, data)
 	b.AppendTime += time.Since(t2)
 	if err != nil {
 		return fp, false, err
 	}
+	if state == claimStored {
+		b.Dups++
+		return fp, true, nil
+	}
 	b.seen[fp] = struct{}{}
 	b.pending = append(b.pending, index.Entry{FP: fp, Loc: loc})
+	if state == claimShared {
+		// Someone else wrote the record, but it may not be durable yet. It is
+		// in our pending list, so our own Commit fsyncs the log past it.
+		b.Dups++
+		b.Shared++
+		b.s.shared.Add(1)
+		return fp, true, nil
+	}
 	b.New++
 	b.NewBytes += int64(len(data))
 	return fp, false, nil
+}
+
+type claimState int
+
+const (
+	claimNew    claimState = iota // we appended it
+	claimShared                   // another batch appended it; not indexed yet
+	claimStored                   // indexed since we last looked
+)
+
+// claim finds or creates the one record for fp, as a single atomic step.
+func (s *Store) claim(fp segment.Fingerprint, data []byte) (segment.Location, claimState, error) {
+	s.inflightMu.Lock()
+	defer s.inflightMu.Unlock()
+	// Look again: the owner may have committed since Add's lock-free check.
+	// Commit indexes before it unregisters, so one of the two always has it.
+	if loc, ok := s.idx.Get(fp); ok {
+		return loc, claimStored, nil
+	}
+	if loc, ok := s.inflight[fp]; ok {
+		return loc, claimShared, nil
+	}
+	loc, err := s.log.Append(fp, data)
+	if err != nil {
+		return loc, claimNew, err
+	}
+	s.inflight[fp] = loc
+	return loc, claimNew, nil
 }
 
 // Commit makes the batch durable, then indexes it. Even after an error the
@@ -236,13 +288,22 @@ func (b *Batch) Commit() error {
 		return err
 	}
 	for _, e := range b.pending { // ... then the pointers
-		if !b.s.idx.Add(e.FP, e.Loc) {
-			b.Orphans++ // another batch stored the same chunk first
+		if b.s.idx.Add(e.FP, e.Loc) {
+			continue
+		}
+		// Already indexed: normal if a batch sharing this record got here first.
+		if cur, _ := b.s.idx.Get(e.FP); cur != e.Loc {
+			b.Orphans++ // a second copy exists: claim should make this impossible
 			b.s.orphans.Add(1)
 			b.s.logger.Debug("orphan", "fingerprint", hex.EncodeToString(e.FP[:6]),
 				"segment", e.Loc.Segment, "offset", e.Loc.Offset, "bytes", e.Loc.Length)
 		}
 	}
+	b.s.inflightMu.Lock() // only after indexing: see claim
+	for _, e := range b.pending {
+		delete(b.s.inflight, e.FP)
+	}
+	b.s.inflightMu.Unlock()
 	b.s.logger.Debug("batch committed", "new", b.New, "dups", b.Dups, "new_bytes", b.NewBytes,
 		"orphans", b.Orphans, "fsync_wait", b.SyncTime)
 	return nil
@@ -323,7 +384,7 @@ func (s *Store) Lookup(fp segment.Fingerprint) (segment.Location, bool) { return
 
 // Stats returns counters since Open.
 func (s *Store) Stats() Stats {
-	return Stats{Entries: s.idx.Len(), Log: s.log.Stats(), Orphans: s.orphans.Load()}
+	return Stats{Entries: s.idx.Len(), Log: s.log.Stats(), Orphans: s.orphans.Load(), Shared: s.shared.Load()}
 }
 
 // Close writes a checkpoint if the store changed since it was opened (so the

@@ -107,13 +107,10 @@ func TestGCRespectsMinGarbage(t *testing.T) {
 func TestGCCollectsOrphans(t *testing.T) {
 	_, s, _ := gcStore(t)
 	defer s.Close()
-	b1, b2 := s.NewBatch(), s.NewBatch()
-	b1.Add([]byte("raced"))
-	b2.Add([]byte("raced"))
-	b1.Commit()
-	b2.Commit()
-	if s.Stats().Orphans != 1 {
-		t.Fatal("setup: no orphan")
+	s.Put([]byte("raced"))
+	// Stores written before ADR 0015 (and crashed GCs) hold second copies.
+	if _, err := s.log.Append(Fingerprint([]byte("raced")), []byte("raced")); err != nil {
+		t.Fatal(err)
 	}
 	s.log.Sync()
 	// seal the segment holding them by filling a new one

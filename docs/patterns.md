@@ -13,6 +13,7 @@ changes a pattern.
 | 3 | Profiling behind flags (CPU, heap, block, mutex, trace, live pprof), profile paths logged with run_id, runtime health in progress logs |
 | 3 | Content-addressed metadata (manifest stored as chunks), commit-point file, incremental scan by metadata, untrusted-input restore (IsLocal, verify, temp + rename) |
 | 3 | Mark and sweep, abort on incomplete mark, compaction with threshold, copy-then-delete ordering, compare-and-swap repoint, advisory file lock, crash injection per step |
+| 3 | In-flight table (request coalescing), no hold-and-wait, short critical section |
 | AI-1 | Eval-driven development, baseline first, inverted index, test-data integrity test |
 | 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
@@ -76,11 +77,19 @@ changes a pattern.
 
 ## Concurrency patterns
 
-### First writer wins (orphans instead of locks)
-- **Where:** `Batch.Commit` → `index.Add` returns false if another batch got
-  there first; that record is an orphan, counted, left for GC.
-- **Why:** locking every in-flight chunk costs on every write; duplicates
-  racing are rare (0.55% of records on the Go source tree).
+### In-flight table (request coalescing)
+- **Where:** `store.claim` ([ADR 0015](decisions/0015-in-flight-table.md)).
+- **Why:** many workers wanting the same new chunk produce one write. Same idea
+  as Go's `singleflight`, but the others reuse the result without waiting.
+
+### Break the cycle by not waiting
+- **Where:** `Batch.Commit`: each batch fsyncs everything it depends on itself.
+- **Why:** deadlock needs hold-and-wait. Nobody waits for another batch, so
+  crossed dependencies (A needs B's chunk, B needs A's) are harmless.
+
+### Short critical section
+- **Where:** `inflightMu` covers lookup + append, never the fsync.
+- **Why:** a lock held across a 3 ms flush would undo group commit.
 
 ### Batching durability (one fsync per file)
 - **Where:** `store.Batch`: Add appends, Commit fsyncs once, then indexes.
