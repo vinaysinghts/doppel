@@ -223,7 +223,9 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				secs := time.Since(start).Seconds()
 				attrs := []any{"files", fmt.Sprintf("%d/%d", files, len(jobs)),
 					"read", units.Bytes(b), "mb_per_s", fmt.Sprintf("%.0f", float64(b)/secs/1e6),
-					"new_bytes", units.Bytes(doneNew.Load()), "orphans", s.Stats().Orphans}
+					"new_bytes", units.Bytes(doneNew.Load()), "orphans", s.Stats().Orphans,
+					slog.Group("raw", "files_done", files, "files_total", len(jobs), "bytes_done", b,
+						"bytes_total", totalBytes-skippedBytes, "bytes_new", doneNew.Load())}
 				logger.Info("progress", append(attrs, runtimeAttrs()...)...)
 			case <-stopProgress:
 				return
@@ -292,6 +294,8 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	ph.read = elapsed
 	close(stopProgress)
 	<-progressDone
+
+	logger.Info("files read", "files", files, "took", elapsed.Round(time.Millisecond))
 
 	// Commit point: data is durable, now the manifest, then the snapshot file.
 	var snap snapshot.Snapshot
@@ -366,7 +370,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		"took", wall.Round(time.Millisecond), "open_store", ph.open.Round(time.Millisecond),
 		"load_previous", ph.prev.Round(time.Millisecond), "walk", ph.walk.Round(time.Millisecond),
 		"read_files", ph.read.Round(time.Millisecond), "write_snapshot", ph.snapshot.Round(time.Millisecond),
-		"checkpoint", ph.close.Round(time.Millisecond)}, runtimeAttrs()...)...)
+		"checkpoint", ph.close.Round(time.Millisecond), stageAttr(total.t, elapsed, nw)}, runtimeAttrs()...)...)
 	switch {
 	case ctx.Err() != nil:
 		fmt.Fprintln(stderr, "doppel: interrupted; no snapshot saved. Stored chunks are durable: re-run to finish.")
@@ -391,6 +395,12 @@ func (p phases) print(w io.Writer, total time.Duration) {
 		total.Round(time.Millisecond), p.open.Round(time.Millisecond), p.prev.Round(time.Millisecond),
 		p.walk.Round(time.Millisecond), p.read.Round(time.Millisecond), p.snapshot.Round(time.Millisecond),
 		p.close.Round(time.Millisecond))
+}
+
+// stageAttr is the stage table as a log group, for tools that draw it.
+func stageAttr(t stages, wall time.Duration, workers int) slog.Attr {
+	return slog.Group("stages", "open", t.Open, "read_chunk", t.Read, "hash", t.Hash, "index", t.Index,
+		"append", t.Append, "fsync", t.Fsync, "check", t.Check, "idle", max(0, time.Duration(workers)*wall-t.total()))
 }
 
 // jobsByIdx finds the job for a slot. jobs are in slot order, so binary search.

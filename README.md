@@ -30,6 +30,12 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
 - Garbage collection: `doppel forget` removes snapshots, `doppel gc` marks
   every chunk still needed and compacts segments that are mostly garbage,
   crash-safely ([ADR 0014](docs/decisions/0014-garbage-collection.md)).
+- Web UI: `doppel serve` runs backups, restores, checks and garbage collection
+  as jobs on one page, with live progress and full output, on this machine only
+  ([ADR 0016](docs/decisions/0016-web-ui-and-job-queue.md)).
+
+  ![The doppel web UI during a backup](docs/ui.png)
+
 - `cmd/triage` searches past incidents and runbooks, and measures search
   quality on an eval set: the retrieval half of the AI failure-triage
   assistant ([ADR 0008](docs/decisions/0008-triage-assistant-retrieval.md)).
@@ -53,6 +59,7 @@ go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 
 ```bash
 go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents   # writes real data
+go run ./cmd/doppel serve -store ~/doppel-store     # then open http://127.0.0.1:7420
 go run ./cmd/doppel verify -store ~/doppel-store
 go run ./cmd/doppel snapshots -store ~/doppel-store
 go run ./cmd/doppel restore -store ~/doppel-store -to ~/restored     # latest snapshot

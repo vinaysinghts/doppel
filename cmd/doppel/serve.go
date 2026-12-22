@@ -1,0 +1,457 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/vinaysinghts/doppel/internal/jobs"
+	"github.com/vinaysinghts/doppel/internal/snapshot"
+	"github.com/vinaysinghts/doppel/internal/store"
+)
+
+//go:embed web
+var webFiles embed.FS
+
+// serve runs the web UI: a job queue around the other commands (ADR 0016).
+func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fl := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fl.SetOutput(stderr)
+	addr := fl.String("addr", "127.0.0.1:7420", "address to listen on; this machine only")
+	stateDir := fl.String("state", "", "folder for job history (default: doppel in your user config folder)")
+	storeDir := fl.String("store", "", "also list this store")
+	if err := fl.Parse(args); err != nil || fl.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: doppel serve [-addr 127.0.0.1:7420] [-store DIR] [-state DIR]")
+		return 2
+	}
+	host, _, err := net.SplitHostPort(*addr)
+	if err != nil || !isLoopback(host) {
+		// The UI can read and overwrite any file this user can, and has no login.
+		fmt.Fprintf(stderr, "doppel: -addr %s: only 127.0.0.1, ::1 or localhost is allowed, because the UI has no login\n", *addr)
+		return 2
+	}
+	if *stateDir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			fmt.Fprintf(stderr, "doppel: %v (use -state DIR)\n", err)
+			return 1
+		}
+		*stateDir = filepath.Join(base, "doppel")
+	}
+	m, err := jobs.New(*stateDir, run)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: %v\n", err)
+		return 1
+	}
+	if *storeDir != "" {
+		p, err := cleanPath(*storeDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "doppel: %v\n", err)
+			return 2
+		}
+		m.AddStore(p)
+	}
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: %v\n", err)
+		return 1
+	}
+	srv := &http.Server{Handler: newHandler(m), ReadHeaderTimeout: 5 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx }} // ends event streams on Ctrl-C
+	go srv.Serve(ln)
+	fmt.Fprintf(stdout, "doppel UI: http://%s\njob history: %s\nCtrl-C stops the server and any running job\n", ln.Addr(), *stateDir)
+	<-ctx.Done()
+	fmt.Fprintln(stdout, "stopping...")
+	m.Close()
+	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	srv.Shutdown(stopCtx)
+	return 0
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// guard keeps other web pages out. A page on any site can send requests to
+// 127.0.0.1 from the user's browser, so:
+//   - Host must name this machine (stops DNS rebinding: evil.com resolving here);
+//   - anything that changes state needs a custom header, which a foreign page
+//     can't send without a CORS preflight, and we never answer one.
+func guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if !isLoopback(strings.Trim(host, "[]")) {
+			http.Error(w, "unknown host", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-Doppel") == "" {
+			http.Error(w, "missing X-Doppel header", http.StatusForbidden)
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func newHandler(m *jobs.Manager) http.Handler {
+	web, _ := fs.Sub(webFiles, "web")
+	mux := http.NewServeMux()
+	mux.Handle("GET /", http.FileServerFS(web))
+	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) { reply(w, 200, readState(m)) })
+	mux.HandleFunc("GET /api/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		run, err := m.Get(r.PathValue("id"))
+		if err != nil {
+			replyErr(w, err)
+			return
+		}
+		reply(w, 200, run)
+	})
+	mux.HandleFunc("POST /api/runs", func(w http.ResponseWriter, r *http.Request) {
+		var req runRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		spec, err := req.spec()
+		if err != nil {
+			replyErr(w, badRequest{err})
+			return
+		}
+		run, err := m.Submit(spec)
+		if err != nil {
+			replyErr(w, err)
+			return
+		}
+		reply(w, http.StatusAccepted, run)
+	})
+	mux.HandleFunc("POST /api/runs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if err := m.Cancel(r.PathValue("id")); err != nil {
+			replyErr(w, err)
+			return
+		}
+		reply(w, http.StatusAccepted, struct{}{})
+	})
+	mux.HandleFunc("POST /api/stores", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Path string }
+		if !decode(w, r, &req) {
+			return
+		}
+		p, err := cleanPath(req.Path)
+		if err == nil {
+			if _, uerr := store.ReadUsage(p); uerr != nil {
+				err = fmt.Errorf("%s is not a doppel store. To create one, back up a folder into it", p)
+			}
+		}
+		if err != nil {
+			replyErr(w, badRequest{err})
+			return
+		}
+		m.AddStore(p)
+		reply(w, 200, struct{}{})
+	})
+	mux.HandleFunc("DELETE /api/stores", func(w http.ResponseWriter, r *http.Request) {
+		m.RemoveStore(r.URL.Query().Get("path"))
+		reply(w, 200, struct{}{})
+	})
+	mux.HandleFunc("GET /api/folders", listFolders)
+	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) { events(m, w, r) })
+	return guard(mux)
+}
+
+// events streams job updates as server-sent events: one-way, plain HTTP, and
+// the browser reconnects by itself.
+func events(m *jobs.Manager, w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	ch, stop := m.Subscribe()
+	defer stop()
+	w.Header().Set("Content-Type", "text/event-stream")
+	fmt.Fprint(w, "retry: 1000\nevent: hello\ndata: {}\n\n")
+	rc.Flush()
+	ping := time.NewTicker(20 * time.Second) // notice a closed tab even when idle
+	defer ping.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ping.C:
+			fmt.Fprint(w, ": ping\n\n")
+		case e, ok := <-ch:
+			if !ok {
+				return // too slow: the browser reconnects and re-fetches
+			}
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.Type, e.Data) // JSON has no raw newlines
+		}
+		if rc.Flush() != nil {
+			return
+		}
+	}
+}
+
+type badRequest struct{ error }
+
+func replyErr(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	var br badRequest
+	switch {
+	case errors.As(err, &br):
+		code = http.StatusBadRequest
+	case errors.Is(err, jobs.ErrNotFound):
+		code = http.StatusNotFound
+	case errors.Is(err, jobs.ErrDuplicate), errors.Is(err, jobs.ErrCantStop), errors.Is(err, jobs.ErrFinished):
+		code = http.StatusConflict
+	case errors.Is(err, jobs.ErrClosing):
+		code = http.StatusServiceUnavailable
+	}
+	reply(w, code, map[string]string{"error": err.Error()})
+}
+
+func reply(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	d.DisallowUnknownFields()
+	if err := d.Decode(v); err != nil {
+		replyErr(w, badRequest{err})
+		return false
+	}
+	return true
+}
+
+// cleanPath makes p absolute and expands a leading "~". A relative path is
+// refused: relative to what would be a guess.
+func cleanPath(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		p = filepath.Join(home, p[1:])
+	}
+	if p == "" {
+		return "", errors.New("enter a folder path")
+	}
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("%q is not a full path; start with / or ~/", p)
+	}
+	return filepath.Clean(p), nil
+}
+
+// inside reports whether p is dir or below it, following symlinks where the
+// paths exist.
+func inside(p, dir string) bool {
+	real := func(x string) string {
+		for rest := ""; ; {
+			if r, err := filepath.EvalSymlinks(x); err == nil {
+				return filepath.Join(r, rest)
+			}
+			if filepath.Dir(x) == x {
+				return filepath.Join(x, rest)
+			}
+			rest = filepath.Join(filepath.Base(x), rest)
+			x = filepath.Dir(x)
+		}
+	}
+	rel, err := filepath.Rel(real(dir), real(p))
+	return err == nil && (rel == "." || filepath.IsLocal(rel))
+}
+
+type runRequest struct {
+	jobs.Spec
+	Original bool `json:"original"` // restore to where the snapshot was taken
+}
+
+// spec validates a request and fills in what the command needs.
+func (q runRequest) spec() (jobs.Spec, error) {
+	s := q.Spec
+	var err error
+	if s.Store, err = cleanPath(s.Store); err != nil {
+		return s, fmt.Errorf("store: %w", err)
+	}
+	if s.Kind != jobs.Ingest {
+		if _, err := store.ReadUsage(s.Store); err != nil {
+			return s, fmt.Errorf("%s is not a doppel store", s.Store)
+		}
+	}
+	var snap snapshot.Snapshot
+	if s.Kind == jobs.Restore || s.Kind == jobs.Forget {
+		if snap, err = snapshot.Load(s.Store, s.Snapshot); err != nil {
+			return s, fmt.Errorf("snapshot %q is not in this store", s.Snapshot)
+		}
+		s.Source = snap.Root
+	}
+	switch s.Kind {
+	case jobs.Ingest:
+		if s.Source, err = cleanPath(s.Source); err != nil {
+			return s, fmt.Errorf("source: %w", err)
+		}
+		if st, err := os.Stat(s.Source); err != nil {
+			return s, fmt.Errorf("source: %s can't be read: %w", s.Source, errors.Unwrap(err))
+		} else if !st.IsDir() {
+			return s, fmt.Errorf("source: %s is not a folder", s.Source)
+		}
+		if inside(s.Store, s.Source) {
+			return s, errors.New("the store is inside the source folder, so every backup would back up the store itself. Pick a store outside it")
+		}
+		if inside(s.Source, s.Store) {
+			return s, errors.New("the source is inside the store folder")
+		}
+		if entries, err := os.ReadDir(s.Store); err == nil && len(entries) > 0 {
+			if _, err := store.ReadUsage(s.Store); err != nil {
+				return s, fmt.Errorf("%s already has other files in it. Pick an empty or new folder for a new store", s.Store)
+			}
+		}
+	case jobs.Restore:
+		if q.Original {
+			s.To, s.Overwrite = snap.Root, true
+			st, err := os.Stat(snap.Root)
+			switch {
+			case err == nil && !st.IsDir():
+				s.To = filepath.Dir(snap.Root) // a single file was backed up
+			case err != nil && snap.Files == 1:
+				return s, fmt.Errorf("%s no longer exists and may have been a file or a folder. Restore to another folder instead", snap.Root)
+			}
+		} else if s.To, err = cleanPath(s.To); err != nil {
+			return s, fmt.Errorf("target: %w", err)
+		}
+		if inside(s.To, s.Store) {
+			return s, errors.New("the target is inside the store folder")
+		}
+	case jobs.GC:
+		if s.MinGarbage < 0 || s.MinGarbage > 1 {
+			return s, errors.New("the garbage threshold must be between 0 and 100%")
+		}
+	case jobs.Verify, jobs.Forget:
+	default:
+		return s, fmt.Errorf("unknown job kind %q", s.Kind)
+	}
+	return s, nil
+}
+
+type snapInfo struct {
+	ID            string    `json:"id"`
+	Time          time.Time `json:"time"`
+	Files         int       `json:"files"`
+	Bytes         int64     `json:"bytes"`
+	ManifestBytes int64     `json:"manifest_bytes"`
+}
+
+type planInfo struct {
+	Source    string     `json:"source"`
+	Store     string     `json:"store"`
+	Snapshots []snapInfo `json:"snapshots"` // oldest first
+}
+
+type storeInfo struct {
+	Path string `json:"path"`
+	store.Usage
+	Snapshots     int    `json:"snapshots"`
+	SnapshotBytes int64  `json:"snapshot_bytes"` // sum over snapshots: the size without dedupe
+	DiskFree      int64  `json:"disk_free"`      // -1 = unknown
+	Error         string `json:"error,omitempty"`
+}
+
+type state struct {
+	Home   string      `json:"home"`
+	Stores []storeInfo `json:"stores"`
+	Plans  []planInfo  `json:"plans"`
+	Runs   []jobs.Run  `json:"runs"`
+}
+
+// readState collects everything the page shows. It never opens a store, so it
+// works while a job holds the lock. Plans are the saved source and store
+// pairs plus any pair found in the stores' snapshots, so backups made from
+// the terminal show up too.
+func readState(m *jobs.Manager) state {
+	stores, plans := m.Config()
+	st := state{Stores: []storeInfo{}, Plans: []planInfo{}, Runs: m.Runs()}
+	st.Home, _ = os.UserHomeDir()
+	at := map[jobs.Plan]int{}
+	plan := func(p jobs.Plan) *planInfo {
+		i, ok := at[p]
+		if !ok {
+			i = len(st.Plans)
+			at[p] = i
+			st.Plans = append(st.Plans, planInfo{Source: p.Source, Store: p.Store, Snapshots: []snapInfo{}})
+		}
+		return &st.Plans[i]
+	}
+	for _, p := range plans {
+		plan(p)
+	}
+	for _, path := range stores {
+		info := storeInfo{Path: path, DiskFree: diskFree(path)}
+		u, err := store.ReadUsage(path)
+		if err != nil {
+			info.Error = "not created yet, or not reachable"
+		}
+		info.Usage = u
+		snaps, err := snapshot.List(path)
+		if err != nil {
+			info.Error = err.Error()
+		}
+		for _, s := range snaps {
+			info.Snapshots++
+			info.SnapshotBytes += s.Bytes
+			p := plan(jobs.Plan{Source: s.Root, Store: path})
+			p.Snapshots = append(p.Snapshots, snapInfo{s.ID, s.Time, s.Files, s.Bytes, s.ManifestBytes})
+		}
+		st.Stores = append(st.Stores, info)
+	}
+	return st
+}
+
+// listFolders suggests folders for a half-typed path. Browsers don't reveal
+// real paths from a file picker, so the server does the looking.
+func listFolders(w http.ResponseWriter, r *http.Request) {
+	out := []string{}
+	p := r.URL.Query().Get("path")
+	dir, prefix := filepath.Split(p)
+	if dir == "" {
+		dir, prefix = "~/", ""
+	}
+	if clean, err := cleanPath(dir); err == nil {
+		entries, _ := os.ReadDir(clean)
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix)) || (prefix == "" && strings.HasPrefix(name, ".")) {
+				continue
+			}
+			if e.IsDir() {
+				out = append(out, dir+name)
+			}
+			if len(out) == 50 {
+				break
+			}
+		}
+	}
+	sort.Strings(out)
+	reply(w, 200, out)
+}

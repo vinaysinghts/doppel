@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/manifest"
@@ -79,6 +79,7 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	only := fl.String("only", "", "restore only paths starting with this prefix")
 	overwrite := fl.Bool("overwrite", false, "replace files that already exist in -to")
 	workers := fl.Int("workers", 0, "files restored at once (0 = one per CPU)")
+	every := fl.Duration("progress", 5*time.Second, "log progress this often (0 = off)")
 	lf := addLogFlags(fl)
 	pf := addProfFlags(fl)
 	if err := fl.Parse(args); err != nil || *dir == "" || *to == "" {
@@ -160,7 +161,11 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	logger.Info("restore started", "snapshot", snap.ID, "root", snap.Root, "files", len(todo), "to", *to)
 
 	start := time.Now()
-	var done atomic.Int64
+	var todoBytes int64
+	for _, e := range todo {
+		todoBytes += e.Size
+	}
+	lastLog := start
 	newWorker := func() func(context.Context, manifest.Entry) restoreResult {
 		return func(ctx context.Context, e manifest.Entry) restoreResult {
 			n, err := restoreFile(ctx, s, *to, e, *overwrite)
@@ -181,7 +186,11 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		logger.Debug("restored", "path", r.path, "bytes", r.bytes)
 		files++
 		bytes += r.bytes
-		done.Add(1)
+		if *every > 0 && time.Since(lastLog) >= *every { // the collector is one goroutine
+			lastLog = time.Now()
+			logger.Info("progress", "files", fmt.Sprintf("%d/%d", files, len(todo)), "written", units.Bytes(bytes),
+				slog.Group("raw", "files_done", files, "files_total", len(todo), "bytes_done", bytes, "bytes_total", todoBytes))
+		}
 	}
 	runErr := pool.Run(ctx, todo, *workers, newWorker, collect)
 	elapsed := time.Since(start)

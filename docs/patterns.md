@@ -14,6 +14,7 @@ changes a pattern.
 | 3 | Content-addressed metadata (manifest stored as chunks), commit-point file, incremental scan by metadata, untrusted-input restore (IsLocal, verify, temp + rename) |
 | 3 | Mark and sweep, abort on incomplete mark, compaction with threshold, copy-then-delete ordering, compare-and-swap repoint, advisory file lock, crash injection per step |
 | 3 | In-flight table (request coalescing), no hold-and-wait, short critical section |
+| 3 | Job queue with per-resource serialization, server-sent events, drop slow consumers, localhost hardening (CSRF, DNS rebinding, CSP), one implementation behind two interfaces |
 | AI-1 | Eval-driven development, baseline first, inverted index, test-data integrity test |
 | 2 | Identity-before-content dedupe, platform implementation via build tags, worker pool (fan-out/fan-in), single writer, per-worker resource reuse, factory function, cooperative cancellation, graceful shutdown on signal, close-by-sender, leak test, optimistic concurrency (validate after read), sentinel error, test seam, strategy via standard interface (hash.Hash), validate at the edge, generic worker pool, rolling hash, normalized chunking, zero-copy callback, golden test (format freeze), fingerprint of fingerprints, raw-byte map keys, shared verification helper |
 
@@ -499,6 +500,29 @@ changes a pattern.
 ### Cheap when off
 - **Where:** `logger.Enabled` check before building per-file attributes.
 - **Why:** a million debug lines that aren't printed should cost nothing.
+
+---
+
+## Server and UI patterns
+
+### One implementation behind two interfaces
+- **Where:** `jobs.Runner` runs the CLI's own functions ([ADR 0016](decisions/0016-web-ui-and-job-queue.md)).
+- **Why:** the UI can't disagree with the terminal.
+
+### Per-resource job queue
+- **Where:** `jobs.Manager.dispatch`: one running job per store.
+- **Why:** turns "store is locked" errors into waiting in line; other stores
+  aren't held up.
+
+### Server-sent events, dropping slow consumers
+- **Where:** `events`, `Manager.publish`.
+- **Why:** one-way updates over plain HTTP. A full buffer drops the subscriber
+  instead of blocking the job; it reconnects and re-fetches.
+
+### Localhost is not a security boundary
+- **Where:** `guard` in `cmd/doppel/serve.go`.
+- **Why:** any website can make the browser call 127.0.0.1. Host check, custom
+  header, no CORS, strict CSP.
 
 ---
 

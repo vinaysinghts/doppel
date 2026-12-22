@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -244,4 +245,19 @@ func FromCheckpoint(c Checkpoint) *Index {
 		ix.m[e.FP] = e.Loc
 	}
 	return ix
+}
+
+// CheckpointCount reads only the entry count from a checkpoint's header. It
+// doesn't verify the file, so it is for display, never for decisions.
+func CheckpointCount(path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	var h [headerLen]byte
+	if _, err := io.ReadFull(f, h[:]); err != nil || string(h[:4]) != ckptMagic {
+		return 0, ErrBadCheckpoint
+	}
+	return int64(binary.LittleEndian.Uint64(h[20:])), nil
 }

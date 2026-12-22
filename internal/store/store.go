@@ -402,3 +402,29 @@ func (s *Store) Close() error {
 	s.lock.Close() // releases the flock
 	return err
 }
+
+// Usage is what can be learned about a store without opening it, so it works
+// while another process (or a running job) holds the lock.
+type Usage struct {
+	LogBytes int64 `json:"log_bytes"`
+	Segments int   `json:"segments"`
+	Chunks   int64 `json:"chunks"` // from the last checkpoint
+}
+
+// ReadUsage measures the store in dir. A folder that isn't a store is an error.
+func ReadUsage(dir string) (Usage, error) {
+	var u Usage
+	entries, err := os.ReadDir(filepath.Join(dir, logDir))
+	if err != nil {
+		return u, err
+	}
+	for _, e := range entries {
+		// GC may delete a segment between the listing and the stat.
+		if info, err := e.Info(); err == nil && filepath.Ext(e.Name()) == ".log" {
+			u.LogBytes += info.Size()
+			u.Segments++
+		}
+	}
+	u.Chunks, _ = index.CheckpointCount(filepath.Join(dir, ckptName))
+	return u, nil
+}

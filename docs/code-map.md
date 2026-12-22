@@ -164,20 +164,20 @@ goroutines and reads [`Stats` :620](../internal/segment/segment.go#L620) for the
 | # | Where | What happens |
 | --- | --- | --- |
 | 1 | [`ingest` :75](../cmd/doppel/ingest.go#L75) | Parse flags, validate FastCDC params (default 4/16/128 KiB). |
-| 2 | [`openStore` :120](../cmd/doppel/main.go#L120) → [`store.Open` :105](../internal/store/store.go#L105) | Open the segment log (torn tail cut). [`ReadCheckpoint` :193](../internal/index/index.go#L193): valid → [`FromCheckpoint` :241](../internal/index/index.go#L241) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
+| 2 | [`openStore` :123](../cmd/doppel/main.go#L123) → [`store.Open` :105](../internal/store/store.go#L105) | Open the segment log (torn tail cut). [`ReadCheckpoint` :194](../internal/index/index.go#L194): valid → [`FromCheckpoint` :242](../internal/index/index.go#L242) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
 | 3 | `ingest` | `scan.Walk`, then `pool.Run`: one FastCDC splitter per worker. |
-| 4 | [`ingestFile` :425](../cmd/doppel/ingest.go#L425) → [`NewBatch` :199](../internal/store/store.go#L199) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
+| 4 | [`ingestFile` :435](../cmd/doppel/ingest.go#L435) → [`NewBatch` :199](../internal/store/store.go#L199) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
 | 5 | [`Batch.Add` :206](../internal/store/store.go#L206) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `claim`: reuse the record if another batch is writing it, or `log.Append` (page cache only) and register it (ADR 0015). |
-| 6 | [`Batch.Commit` :275](../internal/store/store.go#L275) | One `log.Sync` for the whole file (data), then [`index.Add` :53](../internal/index/index.go#L53) per entry (pointers). Then remove them from the in-flight table. Release the barrier. |
+| 6 | [`Batch.Commit` :275](../internal/store/store.go#L275) | One `log.Sync` for the whole file (data), then [`index.Add` :54](../internal/index/index.go#L54) per entry (pointers). Then remove them from the in-flight table. Release the barrier. |
 | 7 | `ingestFile` | `Check` the file didn't change while read. |
-| 8 | [`Checkpoint` :344](../internal/store/store.go#L344) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :90](../internal/index/index.go#L90). Release, then [`WriteCheckpoint` :138](../internal/index/index.go#L138): `.tmp`, fsync, rename, fsync dir. |
+| 8 | [`Checkpoint` :344](../internal/store/store.go#L344) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :91](../internal/index/index.go#L91). Release, then [`WriteCheckpoint` :139](../internal/index/index.go#L139): `.tmp`, fsync, rename, fsync dir. |
 | 9 | `ingest` | Print files, chunks new vs dup, bytes written, % saved, fsyncs, orphans. |
 | 10 | [`printStages`](../cmd/doppel/ingest.go) | Where worker time went: open, read + chunk, hash, index, append, fsync wait, check, idle (ADR 0011). |
 
 Logging: [`newLogger`](../cmd/doppel/main.go) builds a `slog` logger (text or JSON, `run_id` on every line);
 the store gets it through `store.Options.Logger`. A ticker goroutine logs progress from atomic counters the collector updates.
 
-`doppel verify` ([`verify` :232](../cmd/doppel/main.go#L232)) scans every record, re-hashes it and checks it is indexed.
+`doppel verify` ([`verify` :235](../cmd/doppel/main.go#L235)) scans every record, re-hashes it and checks it is indexed.
 [`Store.Get` :328](../internal/store/store.go#L328) does the same check for one chunk.
 
 ---
@@ -191,6 +191,8 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `cmd/doppel/main.go` | `main` | `main`, `run`, `logFlags`, `addLogFlags`, `newLogger`, `openStore`, `stages`, `stats`, `verify` |
 | `cmd/doppel/ingest.go` | `main` | `job`, `fileResult`, `relPath`, `unchanged`, `ingest`, `phases`, `jobsByIdx`, `printStages`, `ingestFile` | Incremental ingest: skip unchanged files, store the rest, write manifest + snapshot (ADR 0013) |
 | `cmd/doppel/gc.go` | `main` | `forget`, `gc` | Forget snapshots; run mark-and-sweep GC (ADR 0014) |
+| `cmd/doppel/serve.go` | `main` | `serve`, `guard`, `newHandler`, `events`, `runRequest.spec`, `cleanPath`, `inside`, `readState`, `listFolders` | HTTP API and web UI (ADR 0016) |
+| `cmd/doppel/web/` | | `index.html`, `style.css`, `app.js` | The page: sections, dialogs, job details, chunk animation |
 | `cmd/doppel/restore.go` | `main` | `snapshots`, `pickSnapshot`, `restore`, `restoreFile` | List snapshots; restore files verified chunk by chunk | Store a folder as deduplicated chunks; inspect and verify the store |
 | `cmd/doppel/prof.go` | `main` | `profFlags`, `addProfFlags`, `start`, `writeProfile`, `runtimeAttrs` | Profilers behind flags, live pprof server, runtime health numbers (ADR 0012) |
 | `cmd/segbench/main.go` | `main` | `main`, `run`, `bench`, `result` | Durable Puts/s, fsyncs, latency at 1–64 writers |
@@ -213,6 +215,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `internal/store/store.go` | `store` | `Options`, `OpenReport`, `Stats`, `Store`, `Fingerprint`, `Open`, `Batch`, `NewBatch`, `Add`, `Commit`, `Put`, `Get`, `Checkpoint`, `Close` | Dedupe on write: log + index, data before pointer |
 | `internal/store/gc.go` | `store` | `GCOptions`, `GCReport`, `GC`, `hook` | Sweep and crash-safe compaction (ADR 0014) |
 | `internal/store/lock_unix.go`, `lock_other.go` | `store` | `lockDir` | One process per store (`flock`) |
+| `internal/jobs/jobs.go` | `jobs` | `Spec`, `Run`, `Manager`, `Submit`, `dispatch`, `run`, `line`, `Cancel`, `Close`, `Subscribe` | Queue per store, progress from logs, history |
 | `internal/manifest/manifest.go` | `manifest` | `Entry`, `Writer`, `NewWriter`, `Add`, `Close`, `Reader`, `NewReader`, `Next`, `ReadAll` | Sorted binary file list: path, metadata, chunk fingerprints |
 | `internal/snapshot/snapshot.go` | `snapshot` | `Snapshot`, `NewID`, `WriteManifest`, `OpenManifest`, `chunkReader`, `Save`, `List`, `Load`, `Latest`, `LiveSet`, `Forget` | Manifest in and out of the store; snapshot JSON as commit point |
 | `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
@@ -345,6 +348,18 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestRestoreOnlyNoMatchExplains` | cmd/doppel restore_test.go | -only matching nothing exits 1 and lists the top-level names |
 | `TestCrossedBatchesDoNotDeadlock` | inflight_test.go | A needs B's chunk and B needs A's: both commit, each chunk written once |
 | `TestSharerMakesTheRecordDurableItself` | inflight_test.go | a batch sharing another's record fsyncs before success, even if the owner never commits |
+| `TestOneJobPerStoreButStoresInParallel` | jobs_test.go | same store: in order; different stores: together |
+| `TestFailureIsNotCancellation` | jobs_test.go | a failed job says failed, with its reason; a stopped one says canceled |
+| `TestCancelQueuedAndRefuseGC` | jobs_test.go | a queued job can be stopped, a running GC can't |
+| `TestDoubleSubmitRefused` | jobs_test.go | a double click starts one job |
+| `TestProgressHistoryAndRestart` | jobs_test.go | progress parsed from logs; history survives; crashed jobs marked interrupted |
+| `TestCloseInterruptsAndPanicIsContained` | jobs_test.go | shutdown marks jobs; a panic fails one job, not the server |
+| `TestSlowSubscriberIsDropped` | jobs_test.go | a stuck browser tab can't block a job |
+| `TestUIBackupAndRestore` | serve_test.go | whole flow over HTTP, restore elsewhere and in place |
+| `TestUIRejectsBadRequests` | serve_test.go | store inside source, relative paths, non-stores refused with a clear message |
+| `TestUIKeepsOtherSitesOut` | serve_test.go | no header, foreign Host, CORS preflight, non-loopback address all refused |
+| `TestUIEventStream` | serve_test.go | a job's events reach the browser |
+| `TestServeStopsCleanly` | serve_test.go | Ctrl-C ends the server |
 | `TestSecondOpenIsRefused` | store_test.go | a second Open of a locked store gets ErrLocked; Close releases |
 | `TestSegmentsScanSegmentRemove` | segment_test.go | list, scan one segment, remove; active segment protected; gaps survive reopen |
 | `TestSeal` | segment_test.go | Seal starts a new segment only when the active one has records |

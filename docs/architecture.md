@@ -7,6 +7,7 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 3 | Web UI: `doppel serve`, a job queue per store around the CLI commands (`internal/jobs`), live over SSE (ADR 0016) |
 | 3 | In-flight table: concurrent writers share one record per new chunk, no waiting (`store.claim`, ADR 0015) |
 | 3 | Garbage collection: mark (every snapshot) and sweep, crash-safe segment compaction, store lock (`flock`), `doppel forget` and `gc`; verify checks restorability (ADR 0014) |
 | 3 | Backups: manifests stored as chunks (`internal/manifest`), snapshot file as commit point (`internal/snapshot`), incremental ingest skips unchanged files, `doppel restore` and `snapshots` (ADR 0013) |
@@ -452,6 +453,24 @@ flowchart TD
 
 A crash before step 4 leaves extra copies; after it, only garbage. Never a
 pointer to missing data.
+
+---
+
+## 14. Web UI and jobs
+
+[ADR 0016](decisions/0016-web-ui-and-job-queue.md).
+
+```mermaid
+flowchart LR
+    page["page<br/>(embedded HTML, CSS, JS)"] -- "POST /api/runs" --> guard["guard: loopback Host,<br/>X-Doppel header"]
+    guard --> val["validate paths"] --> q["jobs.Manager<br/>one queue per store"]
+    q --> cmd["ingest / restore / gc /<br/>verify / forget<br/>(same code as the CLI)"]
+    cmd --> store[("store<br/>flock per job")]
+    cmd -- "stdout + JSON logs" --> q
+    q -- "SSE: run, line, sample, state" --> page
+    q --> hist[("history<br/>runs/*.json")]
+    page -- "GET /api/state" --> ro["sizes, snapshots, checkpoint header<br/>(no lock needed)"]
+```
 
 ---
 

@@ -147,13 +147,16 @@ func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCRepo
 			rep.FreedBytes += st.size
 		}
 		rep.Took = time.Since(start)
+		s.logger.Info("gc dry run", "segments", rep.Segments, "live_bytes", rep.LiveBytes,
+			"garbage_bytes", rep.GarbageBytes, "compacted", rep.Compacted, "copied_bytes", rep.CopiedBytes,
+			"freed_bytes", rep.FreedBytes, "took", rep.Took)
 		return rep, nil
 	}
 
 	if len(chosen) == 0 && len(drop) == 0 {
 		// Nothing to do, so write nothing: no seal, no checkpoint.
 		rep.Took = time.Since(start)
-		s.logger.Info("gc: nothing worth compacting", "segments", rep.Segments,
+		s.logger.Info("gc: nothing worth compacting", "segments", rep.Segments, "live_bytes", rep.LiveBytes,
 			"garbage_bytes", rep.GarbageBytes, "min_garbage", opt.MinGarbage, "took", rep.Took)
 		return rep, nil
 	}
@@ -221,7 +224,7 @@ func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCRepo
 		rep.FreedBytes += st.size
 	}
 	rep.Took = time.Since(start)
-	s.logger.Info("gc finished", "live_chunks", rep.LiveChunks, "segments", rep.Segments,
+	s.logger.Info("gc finished", "live_chunks", rep.LiveChunks, "live_bytes", rep.LiveBytes, "segments", rep.Segments,
 		"garbage_bytes", rep.GarbageBytes, "compacted", rep.Compacted, "copied_bytes", rep.CopiedBytes,
 		"freed_bytes", rep.FreedBytes, "index_dropped", rep.IndexDropped, "took", rep.Took)
 	return rep, nil

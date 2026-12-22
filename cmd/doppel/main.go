@@ -5,6 +5,7 @@
 //	doppel snapshots -store DIR
 //	doppel forget    -store DIR (-snapshot ID | -keep-last N)
 //	doppel gc        -store DIR [-min-garbage 0.2] [-dry-run]
+//	doppel serve     [-addr 127.0.0.1:7420] [-store DIR]   web UI
 //	doppel stats     -store DIR
 //	doppel verify    -store DIR
 //
@@ -47,7 +48,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|forget|gc|stats|verify -store DIR [flags]")
+		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|forget|gc|stats|verify|serve -store DIR [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -65,6 +66,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return forget(args[1:], stdout, stderr)
 	case "gc":
 		return gc(args[1:], stdout, stderr)
+	case "serve":
+		return serve(ctx, args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "doppel: unknown command %q\n", args[0])
 		return 2
