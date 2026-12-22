@@ -50,6 +50,24 @@ Up to 200 jobs as JSON in the user's config folder (`-state`), written by
 rename. Jobs that were running when the server died are marked interrupted.
 It is history, not backup data, so it isn't fsynced.
 
+### 8. Nothing moves when a job runs (added after first use)
+The first version put a panel for each running job at the top of the page, so
+starting or finishing one pushed every section down or up, and finishing a
+backup re-sorted the rows. Now a job is drawn only in places that already
+exist at the same size when idle:
+- chunks travel along the backup's own line; its status replaces "backed up
+  2 hours ago";
+- verify and GC show on the store's own row;
+- a bar of fixed height at the bottom shows the current job, or the last
+  result;
+- the large animation is in Details, where every box is reserved from the
+  start and shows a dash until its number is known;
+- backups are listed by name, so finishing one never reorders them.
+
+Checked by recording the position and size of every heading, row and button on
+each frame during real jobs: none moved. New Activity rows do push older ones
+down, in the last section of the page only.
+
 ## Found by testing it in a browser
 - **Failed jobs showed as "Stopped".** The context was released before asking
   whether it had been canceled, and releasing it also sets `ctx.Err()`.

@@ -519,6 +519,11 @@ changes a pattern.
 - **Why:** one-way updates over plain HTTP. A full buffer drops the subscriber
   instead of blocking the job; it reconnects and re-fetches.
 
+### Reserve the space, then fill it
+- **Where:** the dock, each backup's line, and Details in `web/app.js`.
+- **Why:** content that appears must not move what someone is reading or about
+  to click. Every live value has a fixed slot that is there when idle.
+
 ### Localhost is not a security boundary
 - **Where:** `guard` in `cmd/doppel/serve.go`.
 - **Why:** any website can make the browser call 127.0.0.1. Host check, custom

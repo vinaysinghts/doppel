@@ -8,7 +8,6 @@ const S = { home: "", stores: [], plans: [], runs: [] };
 let filter = "all", openSnap = null, drawerRun = null, showAll = false;
 const wide = new Set();       // routes showing every snapshot
 const fresh = new Set();      // snapshots that just arrived: animate once
-const lingering = new Map();  // finished jobs still shown under "now"
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 
 /* ---------- helpers ---------- */
@@ -107,8 +106,8 @@ function outcome(r) {
   return "Done";
 }
 function phase(r) {
-  if (r.spec.kind === "gc") return r.phase === "checkpoint written" ? "Deleting old segments" : "Looking for chunks no snapshot needs";
-  if (r.spec.kind === "verify") return "Re-reading and re-hashing every chunk";
+  if (r.spec.kind === "gc") return r.phase === "checkpoint written" ? "Deleting old segments" : "Looking for unused chunks";
+  if (r.spec.kind === "verify") return "Checking every chunk";
   if (r.spec.kind === "restore") return r.phase === "restore started" ? "Writing files" : "Reading the snapshot";
   return { "ingest started": "Opening the store", "index ready": "Scanning folders", "previous snapshot loaded": "Scanning folders",
     "walk done": "Reading changed files", "files read": "Writing the snapshot", "snapshot saved": "Saving the index",
@@ -126,7 +125,7 @@ const runTime = (r) => (r.started ? (new Date(r.finished || Date.now()) - new Da
 
 function render() {
   const key = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
-  renderHeadline(); renderNow(); renderBackups(); renderStores(); renderActivity();
+  renderHeadline(); renderDock(); renderBackups(); renderStores(); renderActivity();
   if (key && !document.querySelector("dialog[open]")) {
     const el = document.querySelector(`[data-key="${CSS.escape(key)}"]`);
     if (el) el.focus({ preventScroll: true });
@@ -139,64 +138,90 @@ function renderHeadline() {
   $("headline").textContent = n ? `${plural(n, "snapshot")} worth ${bytes(would)}, kept in ${bytes(does)}.` : "Backups that store every chunk of data once.";
 }
 
-const jobViews = new Map(); // run id -> live view, updated in place so the animation never restarts
-function renderNow() {
-  const list = S.runs.filter((r) => active(r) || lingering.has(r.id)).reverse();
-  for (const [id, v] of jobViews) if (!list.some((r) => r.id === id)) { v.stop(); v.el.remove(); jobViews.delete(id); }
-  for (const r of list) {
-    if (!jobViews.has(r.id)) { const v = jobView(r); jobViews.set(r.id, v); $("now").append(v.el); }
-    jobViews.get(r.id).update(r);
+/* Layout rule: a job never inserts anything above what the reader is looking
+   at. Every job is drawn in a slot that exists, at the same size, when nothing
+   runs: the backup's own line, the store's own row, and the dock. */
+
+// speeds smooths the progress numbers, per job.
+const speeds = new Map();
+function measure(r) {
+  let v = speeds.get(r.id);
+  if (!v) speeds.set(r.id, (v = { rate: 0, mix: null, p: null, t: 0 }));
+  const p = r.progress, t = performance.now();
+  if (p && (!v.p || t - v.t > 200)) {
+    if (v.p) {
+      const now = Math.max(0, p.bytes_done - v.p.bytes_done) / ((t - v.t) / 1000), d = p.bytes_done - v.p.bytes_done;
+      v.rate = v.rate ? v.rate * 0.6 + now * 0.4 : now;
+      if (d > 0) v.mix = (p.bytes_new - v.p.bytes_new) / d;
+    }
+    v.p = p; v.t = t;
   }
+  return v;
+}
+const moving = (r) => r.status === "running" && r.progress && r.progress.bytes_total > 0 && (r.phase === "walk done" || r.phase === "restore started");
+const share = (r) => (moving(r) ? r.progress.bytes_done / r.progress.bytes_total : null);
+function pace(r) { // one short line, for the narrow slots
+  if (r.status === "queued") return "Waiting its turn";
+  if (!moving(r)) return phase(r);
+  const v = measure(r), left = r.progress.bytes_total - r.progress.bytes_done;
+  return Math.floor(100 * share(r)) + "%" + (v.rate > 0 && left > 0 ? ", about " + dur(left / v.rate) + " left" : "");
 }
 
-function jobView(r) {
-  const canvas = h("canvas", { "aria-hidden": "true" });
-  const fill = h("i"), track = h("div", { class: "track" }, fill);
-  const name = h("h3"), step = h("p", { class: "soft" }), foot = h("div", { class: "job-foot" });
-  const stop = h("button", { onclick: () => attempt(api("POST", `/api/runs/${r.id}/cancel`)) }, "Stop");
-  const el = h("article", { class: "job" },
-    h("div", { class: "job-head" }, name, step, h("div", { class: "actions" }, h("button", { onclick: () => openDrawer(r.id) }, "Details"), stop)),
-    canvas, track, foot);
-  const stream = chunkStream(canvas, r);
-  let last = null, rate = 0;
-  return {
-    el, stop: stream.stop,
-    update(r) {
-      name.textContent = heading(r);
-      step.textContent = r.status === "running" ? phase(r) : outcome(r);
-      step.className = r.status === "failed" ? "bad" : "soft";
-      stop.hidden = !active(r) || r.spec.kind === "gc" || r.spec.kind === "forget";
-      const p = r.progress, frac = p && p.bytes_total ? p.bytes_done / p.bytes_total : null;
-      const reading = r.status === "running" && frac != null && (r.phase === "walk done" || r.phase === "restore started");
-      track.classList.toggle("unknown", r.status === "running" && !reading);
-      fill.style.width = r.status === "done" ? "100%" : reading ? 100 * frac + "%" : r.status === "running" ? "" : "0";
-      if (p && last && p.bytes_done >= last.p.bytes_done) {
-        const dt = (performance.now() - last.t) / 1000;
-        if (dt > 0.2) {
-          const now = (p.bytes_done - last.p.bytes_done) / dt;
-          rate = rate ? rate * 0.6 + now * 0.4 : now;
-          const d = p.bytes_done - last.p.bytes_done;
-          stream.feed(rate, d ? (p.bytes_new - last.p.bytes_new) / d : null); // null: no news, keep the mix
-          last = { p, t: performance.now() };
-        }
-      } else if (p) last = { p, t: performance.now() };
-      canvas.hidden = r.status !== "running"; track.hidden = foot.hidden = r.status === "queued" || (r.status !== "running" && !r.progress);
-      stream.state(r.status, reading);
-      foot.replaceChildren(...jobFacts(r, p, rate));
-    },
-  };
+// Canvases outlive re-rendering: the same element is put back into its slot,
+// so the animation never restarts.
+const streams = new Map(); // slot name + run id -> {canvas, stream}
+function streamFor(slot, r) {
+  const key = slot + r.id;
+  if (!streams.has(key)) {
+    const canvas = h("canvas", { class: slot + "-stream", "aria-hidden": "true" });
+    streams.set(key, { canvas, stream: chunkStream(canvas, r, slot === "wire") });
+  }
+  feed(r);
+  return streams.get(key).canvas;
 }
-function jobFacts(r, p, rate) {
-  const out = [], b = (...x) => h("span", {}, ...x);
-  if (r.status === "running" && p) {
-    out.push(b(h("b", {}, num(p.files_done)), " of ", plural(p.files_total, "file")), b(h("b", {}, bytes(p.bytes_done)), " of ", bytes(p.bytes_total)), b(h("b", {}, bytes(rate)), " per second"));
-    if (rate > 0 && p.bytes_done < p.bytes_total) out.push(b("about ", h("b", {}, dur((p.bytes_total - p.bytes_done) / rate)), " left"));
+function feed(r) {
+  const v = measure(r);
+  for (const slot of ["wire", "drawer"]) { const x = streams.get(slot + r.id); if (x) { x.stream.feed(v.rate, v.mix); x.stream.state(r.status, !!moving(r)); } }
+}
+function dropStreams() {
+  for (const [key, x] of streams) if (!x.canvas.isConnected) { x.stream.stop(); streams.delete(key); }
+}
+
+// tick updates the numbers in place, without rebuilding any section.
+function tick(r) {
+  feed(r);
+  renderDock();
+  for (const el of document.querySelectorAll(`[data-pace="${CSS.escape(r.id)}"]`)) el.textContent = pace(r);
+  if (drawerRun && drawerRun.id === r.id) liveBlock(r);
+}
+
+let dock = null;
+function renderDock() {
+  if (!dock) {
+    const fill = h("i"), d = { fill, track: h("div", { class: "track" }, fill), icon: h("span", { class: "dock-icon" }), name: h("b", { role: "status" }), step: h("span", { class: "soft" }), nums: h("span", { class: "dock-nums" }), more: h("button", { class: "link", onclick: () => $("h-activity").scrollIntoView({ behavior: calm.matches ? "auto" : "smooth" }) }), details: h("button", {}, "Details"), stop: h("button", {}, "Stop") };
+    d.details.onclick = () => d.run && openDrawer(d.run.id);
+    d.stop.onclick = () => d.run && attempt(api("POST", `/api/runs/${d.run.id}/cancel`));
+    dock = d;
+    $("dock").append(d.track, h("div", { class: "dock-in" }, d.icon, h("div", { class: "dock-text" }, d.name, d.step), d.nums, d.more, h("div", { class: "actions" }, d.stop, d.details)));
   }
-  if (r.spec.kind === "ingest") {
-    const x = r.result, nw = x ? x.new_bytes : p ? p.bytes_new : null, all = x ? x.bytes_read : p ? p.bytes_done : null;
-    if (all) out.push(h("span", { class: "key", style: "--c:var(--new)" }, bytes(nw), " new"), h("span", { class: "key", style: "--c:var(--dup)" }, bytes(all - nw), " already stored"));
-  }
-  return out;
+  const d = dock, going = S.runs.filter((r) => r.status === "running"), waiting = S.runs.filter((r) => r.status === "queued");
+  const r = going[going.length - 1] || waiting[waiting.length - 1] || S.runs[0]; // the oldest running job keeps the dock until it ends
+  d.run = r;
+  const set = (el, t) => { if (el.textContent !== t) el.textContent = t; };
+  const show = (el, on) => { el.style.visibility = on ? "" : "hidden"; }; // keeps its space
+  show(d.details, !!r); show(d.stop, r && active(r) && r.spec.kind !== "gc" && r.spec.kind !== "forget");
+  if (!r) { set(d.name, "No jobs yet"); set(d.step, "Backups, restores and checks show their progress here."); show(d.more, false); show(d.track, false); return; }
+  if (d.status !== r.id + r.status) { d.status = r.id + r.status; d.icon.replaceChildren(mark(r.status)); }
+  set(d.name, heading(r));
+  set(d.step, active(r) ? pace(r) : outcome(r) + ", " + ago(r.finished || r.queued));
+  d.step.className = r.status === "failed" ? "bad" : "soft";
+  const p = r.progress;
+  set(d.nums, moving(r) ? `${bytes(p.bytes_done)} of ${bytes(p.bytes_total)}` + (measure(r).rate >= 1 ? `, ${bytes(measure(r).rate)}/s` : "") : "");
+  const n = going.length + waiting.length - (active(r) ? 1 : 0);
+  show(d.more, n > 0); set(d.more, n > 0 ? plural(n, "more job") : "0 more jobs");
+  show(d.track, r.status === "running");
+  d.track.classList.toggle("unknown", r.status === "running" && share(r) == null);
+  d.fill.style.width = share(r) != null ? 100 * share(r) + "%" : "";
 }
 
 function renderBackups() {
@@ -206,11 +231,13 @@ function renderBackups() {
       h("button", { onclick: () => backupDialog() }, "Back up a folder")));
     return;
   }
-  const last = (p) => (p.snapshots.length ? new Date(p.snapshots[p.snapshots.length - 1].time).getTime() : Infinity);
-  box.replaceChildren(...[...S.plans].sort((a, b) => last(b) - last(a)).map(route));
+  // By name, so that finishing a backup never moves a row.
+  box.replaceChildren(...[...S.plans].sort((a, b) => a.source.localeCompare(b.source) || a.store.localeCompare(b.store)).map(route));
+  dropStreams();
 }
 function route(p) {
-  const id = p.source + "\n" + p.store, all = p.snapshots, live = S.runs.find((r) => active(r) && r.spec.kind === "ingest" && r.spec.source === p.source && r.spec.store === p.store);
+  const id = p.source + "\n" + p.store, all = p.snapshots, mine = S.runs.filter((r) => active(r) && (r.spec.kind === "ingest" || r.spec.kind === "restore") && r.spec.source === p.source && r.spec.store === p.store);
+  const live = mine.find((r) => r.status === "running") || mine[mine.length - 1], busy = mine.some((r) => r.spec.kind === "ingest");
   const shown = wide.has(id) ? all : all.slice(-8), picked = all.find((s) => openSnap === p.store + s.id);
   const dots = shown.map((s) => {
     const key = p.store + s.id, isNew = fresh.delete(key);
@@ -218,17 +245,18 @@ function route(p) {
       "aria-label": "Snapshot from " + when(s.time), "aria-expanded": String(openSnap === key),
       onclick: () => { openSnap = openSnap === key ? null : key; render(); } }, h("i"));
   });
-  const wire = h("div", { class: "wire" + (live && live.status === "running" ? " live" : ""), style: wide.has(id) ? "flex-wrap:wrap" : null },
+  const wire = h("div", { class: "wire", style: wide.has(id) ? "flex-wrap:wrap" : null },
+    live && live.status === "running" && streamFor("wire", live),
     all.length > shown.length && h("button", { class: "more", onclick: () => { wide.add(id); render(); } }, plural(all.length - shown.length, "earlier one", "earlier")),
-    all.length ? dots : h("span", { class: "none" }, live ? "First backup" : "No snapshot yet"));
+    all.length ? dots : h("span", { class: "none" }, "No snapshot yet"));
   const newest = all[all.length - 1];
   return h("article", { class: "route" },
     h("div", { class: "route-main" },
       h("div", { class: "end", title: p.source }, h("b", {}, base(p.source)), h("span", {}, parent(p.source))),
       wire,
-      h("div", { class: "end", title: p.store }, h("b", {}, base(p.store)), h("span", {}, newest ? "Backed up " + ago(newest.time) : "Never backed up")),
+      h("div", { class: "end", title: p.store }, h("b", {}, base(p.store)), live ? h("span", { "data-pace": live.id }, pace(live)) : h("span", {}, newest ? "Backed up " + ago(newest.time) : "Never backed up")),
       h("div", { class: "actions" },
-        h("button", { "data-key": "bk" + id, disabled: !!live, onclick: () => attempt(submit({ kind: "ingest", store: p.store, source: p.source })) }, live ? "Backing up" : "Back up now"),
+        h("button", { "data-key": "bk" + id, disabled: busy, onclick: () => attempt(submit({ kind: "ingest", store: p.store, source: p.source })) }, busy ? "Backing up" : "Back up now"),
         h("button", { "data-key": "rs" + id, disabled: !all.length, onclick: () => restoreDialog(p, newest) }, "Restore"))),
     picked && snapPanel(p, picked, all[all.indexOf(picked) - 1]));
 }
@@ -252,14 +280,16 @@ function renderStores() {
     const busy = S.runs.find((r) => r.status === "running" && r.spec.store === s.path);
     const garbage = gc && Math.max(0, gc.result.garbage_bytes - (gc.spec.dry_run ? 0 : (gc.result.freed_bytes || 0) - (gc.result.copied_bytes || 0)));
     const w = (n) => `width:${(100 * n) / top}%`;
+    const own = busy && (busy.spec.kind === "gc" || busy.spec.kind === "verify"), v = (x) => (s.error ? "\u2013" : x);
     return h("article", { class: "store" },
-      h("div", { class: "end", title: s.path }, h("b", {}, base(s.path)), h("span", {}, parent(s.path)), busy && h("p", { class: "soft" }, "In use: " + title(busy)[0].toLowerCase() + title(busy).slice(1))),
-      s.error ? h("p", { class: "soft" }, "This store is " + s.error + ".") : h("div", {},
-        h("div", { class: "twin", role: "img", "aria-label": `${bytes(s.snapshot_bytes)} of snapshots stored in ${bytes(s.log_bytes)}` }, h("i", { class: "would", style: w(s.snapshot_bytes) }), h("i", { class: "does", style: w(s.log_bytes) })),
-        h("p", { class: "twin-key" }, h("span", { class: "key", style: "--c:var(--dup)" }, bytes(s.snapshot_bytes), " in ", plural(s.snapshots, "snapshot")), "\u2002 ", h("span", { class: "key", style: "--c:var(--new)" }, bytes(s.log_bytes), " on disk"),
-          s.snapshot_bytes > s.log_bytes && `\u2002 ${(s.snapshot_bytes / s.log_bytes).toFixed(1)} times smaller`),
-        facts([["Unique chunks", num(s.chunks)], ["Segments", num(s.segments)], ["Free on this disk", bytes(s.disk_free)],
-          ["Garbage", gc ? `${bytes(garbage)}, ${ago(gc.finished)}` : "Not measured"], ["Last verified", vf ? (vf.status === "done" ? ago(vf.finished) : h("span", { class: "bad" }, "Problems found")) : "Never"]])),
+      h("div", { class: "end", title: s.path }, h("b", {}, base(s.path)), h("span", {}, parent(s.path)),
+        busy ? h("span", { "data-pace": own ? busy.id : null }, own ? pace(busy) : "In use by a " + (busy.spec.kind === "ingest" ? "backup" : busy.spec.kind)) : h("span", {}, s.error ? "Not created yet, or not reachable" : "Ready")),
+      h("div", {},
+        h("div", { class: "twin" + (own ? " busy" : ""), role: "img", "aria-label": `${bytes(s.snapshot_bytes)} of snapshots stored in ${bytes(s.log_bytes)}` }, h("i", { class: "would", style: w(s.snapshot_bytes) }), h("i", { class: "does", style: w(s.log_bytes) })),
+        h("p", { class: "twin-key" }, h("span", { class: "key", style: "--c:var(--dup)" }, bytes(s.snapshot_bytes), " in ", plural(s.snapshots, "snapshot")), h("span", { class: "key", style: "--c:var(--new)" }, bytes(s.log_bytes), " on disk"),
+          s.snapshot_bytes > s.log_bytes && h("span", {}, `${(s.snapshot_bytes / s.log_bytes).toFixed(1)} times smaller`)),
+        facts([["Unique chunks", v(num(s.chunks))], ["Segments", v(num(s.segments))], ["Free on this disk", s.disk_free < 0 ? "\u2013" : bytes(s.disk_free)],
+          ["Garbage", gc ? bytes(garbage) : "Not measured"], ["Last verified", vf ? (vf.status === "done" ? ago(vf.finished) : h("span", { class: "bad" }, "Problems found")) : "Never"]])),
       h("div", { class: "actions" },
         h("button", { "data-key": "gc" + s.path, disabled: !!s.error, onclick: () => gcDialog(s) }, "Reclaim space"),
         h("button", { "data-key": "vf" + s.path, disabled: !!s.error, onclick: () => attempt(submit({ kind: "verify", store: s.path })) }, "Verify"),
@@ -284,7 +314,6 @@ function renderActivity() {
 async function submit(spec) {
   const r = await api("POST", "/api/runs", spec);
   upsert(r); render();
-  if (r.status === "queued") toast(`Queued: ${base(r.spec.store)} runs one job at a time`);
 }
 function dialog(...kids) {
   const d = $("dlg");
@@ -362,6 +391,7 @@ for (const d of [$("dlg"), $("drawer")]) d.addEventListener("click", (e) => { if
 
 async function openDrawer(id) {
   try { drawerRun = await api("GET", "/api/runs/" + id); } catch (e) { toast(e.message); return; }
+  drawerRun.watched = active(drawerRun); // it was live when opened: keep the live block to the end
   renderDrawer();
   if (!$("drawer").open) $("drawer").showModal();
   const t = $("term"); if (t && active(drawerRun)) t.scrollTop = t.scrollHeight;
@@ -376,21 +406,38 @@ function renderDrawer() {
   const s = r.spec, rows = [["Started", r.started ? when(r.started) : "Not yet"], ["Took", r.started ? dur(runTime(r)) : "\u2013"], s.source && ["Source", h("span", { class: "path" }, tidy(s.source))], ["Store", h("span", { class: "path" }, tidy(s.store))], s.to && ["Target", h("span", { class: "path" }, tidy(s.to))]];
   $("drawer").replaceChildren(h("div", {},
     h("div", { class: "drawer-head" }, h("div", {}, h("h2", {}, heading(r)), h("p", { class: r.status === "failed" ? "bad" : "soft" }, outcome(r))), h("button", { onclick: () => $("drawer").close() }, "Close")),
+    r.watched && h("div", { id: "live" }, streamFor("drawer", r), h("div", { class: "track" }, h("i")), h("p", { class: "live-nums" })),
     facts(rows), numbers(r, x), chart(r),
+    h("section", {}, h("h3", {}, "Output"), pre),
     s.kind === "ingest" && x.took && breakdown("Where the time went", [["Opening the store", ns(x.open_store)], ["Loading the last snapshot", ns(x.load_previous)], ["Scanning folders", ns(x.walk)], ["Reading files", ns(x.read_files)], ["Writing the snapshot", ns(x.write_snapshot)], ["Saving the index", ns(x.checkpoint)]]),
     x.stages && x.read > 0 && breakdown("What the workers did while reading files", [["Opening files", ns(x.stages.open)], ["Reading and chunking", ns(x.stages.read_chunk)], ["Hashing", ns(x.stages.hash)], ["Index lookups", ns(x.stages.index)], ["Appending to the log", ns(x.stages.append)], ["Waiting for fsync", ns(x.stages.fsync)], ["Checking for changes", ns(x.stages.check)], ["Idle", ns(x.stages.idle)]]),
-    h("section", {}, h("h3", {}, "Same thing in the terminal"), h("div", { class: "cmd" }, h("code", {}, cmd), h("button", { onclick: (e) => navigator.clipboard.writeText(cmd).then(() => { e.target.textContent = "Copied"; }, () => toast("Couldn't copy. Select the command instead.")) }, "Copy"))),
-    h("section", {}, h("h3", {}, "Output"), pre)));
+    h("section", {}, h("h3", {}, "Same thing in the terminal"), h("div", { class: "cmd" }, h("code", {}, cmd), h("button", { onclick: (e) => navigator.clipboard.writeText(cmd).then(() => { e.target.textContent = "Copied"; }, () => toast("Couldn't copy. Select the command instead.")) }, "Copy")))));
+  if (r.watched) liveBlock(r);
+  dropStreams();
   $("drawer").scrollTop = scroll;
   pre.scrollTop = pinned && active(r) ? pre.scrollHeight : at;
 }
+// liveBlock is the animation, bar and numbers at the top of a job opened while
+// it was active. It stays when the job ends, so nothing below it moves.
+function liveBlock(r) {
+  const box = $("live"); if (!box) return;
+  const p = r.progress, track = box.querySelector(".track"), fill = track.firstChild;
+  track.classList.toggle("unknown", r.status === "running" && share(r) == null);
+  fill.style.width = r.status === "done" ? "100%" : share(r) != null ? 100 * share(r) + "%" : "";
+  const nums = box.querySelector(".live-nums");
+  if (!active(r)) nums.replaceChildren(outcome(r));
+  else if (!moving(r)) nums.replaceChildren(pace(r));
+  else nums.replaceChildren(...[h("span", {}, `${num(p.files_done)} of ${plural(p.files_total, "file")}`), h("span", {}, pace(r)),
+    r.spec.kind === "ingest" && h("span", { class: "key", style: "--c:var(--new)" }, bytes(p.bytes_new), " new"), r.spec.kind === "ingest" && h("span", { class: "key", style: "--c:var(--dup)" }, bytes(p.bytes_done - p.bytes_new), " already stored")].filter(Boolean));
+}
+// Before the result is in, the same boxes show a dash.
 function numbers(r, x) {
-  if (!r.result) return null;
+  const v = (y) => (r.result ? y : "\u2013");
   switch (r.spec.kind) {
-    case "ingest": return facts([["Files", num(x.files)], ["Skipped, unchanged", num(x.skipped)], ["Read", `${num(x.read)}, ${bytes(x.bytes_read)}`], ["New data", bytes(x.new_bytes)], ["New chunks", num(x.new_chunks)], ["Double writes avoided", num(x.shared_in_flight)], ["fsyncs", num(x.fsyncs)], x.errors > 0 && ["Errors", h("span", { class: "bad" }, num(x.errors))]]);
-    case "restore": return facts([["Files", num(x.files)], ["Size", bytes(x.bytes)], ["Errors", num(x.errors)]]);
-    case "gc": return facts([["Live", bytes(x.live_bytes)], ["Garbage", bytes(x.garbage_bytes)], ["Segments", num(x.segments)], ["Rewritten", num(x.compacted)], ["Copied", bytes(x.copied_bytes)], [r.spec.dry_run ? "Would free" : "Freed", bytes((x.freed_bytes || 0) - (x.copied_bytes || 0))]]);
-    case "verify": return facts([["Chunks checked", num(x.records)], ["Damaged", num(x.bad)], ["Missing", num(x.missing)], ["Garbage records", num(x.garbage)]]);
+    case "ingest": return facts([["Files", v(num(x.files))], ["Skipped, unchanged", v(num(x.skipped))], ["Read", v(num(x.read))], ["Size read", v(bytes(x.bytes_read))], ["New data", v(bytes(x.new_bytes))], ["New chunks", v(num(x.new_chunks))], ["Double writes avoided", v(num(x.shared_in_flight))], ["fsyncs", v(num(x.fsyncs))], ["Errors", v(num(x.errors))]]);
+    case "restore": return facts([["Files", v(num(x.files))], ["Size", v(bytes(x.bytes))], ["Errors", v(num(x.errors))]]);
+    case "gc": return facts([["Live", v(bytes(x.live_bytes))], ["Garbage", v(bytes(x.garbage_bytes))], ["Segments", v(num(x.segments))], ["Rewritten", v(num(x.compacted))], ["Copied", v(bytes(x.copied_bytes || 0))], [r.spec.dry_run ? "Would free" : "Freed", v(bytes((x.freed_bytes || 0) - (x.copied_bytes || 0)))]]);
+    case "verify": return facts([["Chunks checked", v(num(x.records))], ["Damaged", v(num(x.bad))], ["Missing", v(num(x.missing))], ["Garbage records", v(num(x.garbage))]]);
   }
   return null;
 }
@@ -404,7 +451,8 @@ function breakdown(name, rows) {
 }
 function chart(r) {
   const s = r.samples || [];
-  if (s.length < 3) return null;
+  if (r.spec.kind !== "ingest" && r.spec.kind !== "restore") return null;
+  if (s.length < 3) return h("section", {}, h("h3", {}, "Speed"), h("p", { class: "chart no-chart soft" }, active(r) ? "Appears once files are being read." : "Too little was read to chart."), h("p", {}, "\u00a0"));
   const W = 640, H = 130, pts = [];
   for (let i = 1; i < s.length; i++) { const dt = s[i].sec - s[i - 1].sec; if (dt > 0) pts.push([s[i].sec, (s[i].bytes - s[i - 1].bytes) / dt, (s[i].new - s[i - 1].new) / dt]); }
   const t0 = pts[0][0], t1 = pts[pts.length - 1][0], max = Math.max(1, ...pts.map((p) => p[1]));
@@ -430,28 +478,32 @@ function termLine(l) {
 // Chunks travel from source to store. Speed and the pink/blue mix follow the
 // job's real numbers. A blue chunk finds its twin already in the store and
 // merges into it; a pink one adds a new cell.
-function chunkStream(canvas, run) {
+function chunkStream(canvas, run, wire) {
   const ctx = canvas.getContext("2d"), kind = run.spec.kind, back = kind === "restore", scan = kind === "gc" || kind === "verify" || kind === "forget";
   const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
   let ink = {}, W = 0, H = 0, raf = 0, prev = 0, due = 0, rate = 0, mix = null, on = false, head = 0;
-  const cell = 9, gap = 3, step = cell + gap, moving = [], grid = [];
+  const cell = wire ? 7 : 9, gap = 3, step = cell + gap, flying = [], grid = [];
   function size() {
     const d = devicePixelRatio || 1, b = canvas.getBoundingClientRect();
-    if (!b.width) return;
+    if (!b.width || !canvas.isConnected) return;
     W = b.width; H = b.height; canvas.width = W * d; canvas.height = H * d; ctx.setTransform(d, 0, 0, d, 0, 0);
     ink = { new: css("--new"), dup: css("--dup"), both: css("--both"), line: css("--line") };
     const rows = Math.floor(H / step), cols = scan ? Math.floor(W / step) : Math.max(6, Math.floor((W * 0.3) / step)), n = rows * cols;
     while (grid.length < n) grid.push({ f: 0, c: "both", on: scan || back || Math.random() < 0.35 });
     grid.length = n; grid.rows = rows; grid.cols = cols;
+    if (wire) grid.length = 0;
     draw(0);
   }
+  // On a backup's line there is no room for the store's cells: new chunks run
+  // through to the store, known ones fade out on the way.
   const place = (i) => [(scan ? 0 : W - grid.cols * step) + Math.floor(i / grid.rows) * step, (H - grid.rows * step) / 2 + (i % grid.rows) * step];
   function spawn() {
+    if (wire) { flying.push({ isNew: !back && Math.random() < mix, y: H / 2 - cell / 2 + (Math.floor(Math.random() * 3) - 1) * step, t: 0, v: 0.45 + Math.random() * 0.25 }); return; }
     const isNew = !back && Math.random() < mix;
     let i = -1;
     if (isNew) { const free = grid.map((g, k) => (g.on || g.taken ? -1 : k)).filter((k) => k >= 0); if (!free.length) { for (const g of grid) if (Math.random() < 0.5) g.on = false; return; } i = free[Math.floor(Math.random() * Math.min(free.length, grid.rows * 2))]; grid[i].taken = true; }
     else { const have = grid.map((g, k) => (g.on ? k : -1)).filter((k) => k >= 0); if (!have.length) return; i = have[Math.floor(Math.random() * have.length)]; }
-    moving.push({ i, isNew, y: H * (0.15 + 0.7 * Math.random()), t: 0, v: 0.55 + Math.random() * 0.3 });
+    flying.push({ i, isNew, y: H * (0.15 + 0.7 * Math.random()), t: 0, v: 0.55 + Math.random() * 0.3 });
   }
   function box(x, y, s, color, a) { ctx.globalAlpha = a; ctx.fillStyle = color; ctx.beginPath(); ctx.roundRect(x, y, s, s, 2); ctx.fill(); }
   function draw(dt) {
@@ -464,7 +516,8 @@ function chunkStream(canvas, run) {
       box(x, y, cell, g.on ? ink.both : ink.line, g.on ? 0.55 : 0.5);
       if (glow > 0) box(x, y, cell, g.c === "new" ? ink.new : ink.dup, glow);
     });
-    for (const m of moving) {
+    for (const m of flying) {
+      if (wire) { const u = back ? 1 - m.t : m.t; box(u * (W + cell) - cell, m.y, cell, m.isNew ? ink.new : ink.dup, m.isNew ? 1 : Math.min(1, (1 - m.t) * 2.2)); continue; }
       const [gx, gy] = place(m.i), e = m.t * m.t * (3 - 2 * m.t), t = back ? 1 - e : e;
       const x = -cell + (gx + cell) * t, y = m.y + (gy - m.y) * Math.pow(t, 3);
       box(x, y, cell, m.isNew ? ink.new : ink.dup, 1);
@@ -473,14 +526,14 @@ function chunkStream(canvas, run) {
   }
   function frame(now) {
     const dt = Math.min(0.05, (now - prev) / 1000 || 0); prev = now;
-    if (on && !scan) { due += dt * (rate && mix != null ? Math.min(70, 6 + 7 * Math.log2(1 + rate / 1e6)) : 0); while (due > 1) { due--; if (moving.length < 160) spawn(); } }
+    if (on && !scan) { due += dt * (rate && mix != null ? Math.min(wire ? 30 : 70, (wire ? 3 : 6) + (wire ? 3 : 7) * Math.log2(1 + rate / 1e6)) : 0); while (due > 1) { due--; if (flying.length < 160) spawn(); } }
     if (scan && on) { head += dt * W * 0.45; if (head > W + 90) head = 0; }
-    for (let k = moving.length - 1; k >= 0; k--) {
-      const m = moving[k]; m.t += dt * m.v;
-      if (m.t >= 1) { moving.splice(k, 1); const g = grid[m.i]; if (g) { g.on = true; g.taken = false; g.f = 1; g.c = m.isNew ? "new" : "dup"; } }
+    for (let k = flying.length - 1; k >= 0; k--) {
+      const m = flying[k]; m.t += dt * m.v;
+      if (m.t >= 1) { flying.splice(k, 1); const g = wire ? null : grid[m.i]; if (g) { g.on = true; g.taken = false; g.f = 1; g.c = m.isNew ? "new" : "dup"; } }
     }
     draw(dt);
-    raf = on || moving.length || grid.some((g) => g.f > 0) ? requestAnimationFrame(frame) : 0;
+    raf = on || flying.length || grid.some((g) => g.f > 0) ? requestAnimationFrame(frame) : 0;
   }
   const wake = () => { if (!raf && !calm.matches) { prev = performance.now(); raf = requestAnimationFrame(frame); } };
   const ro = new ResizeObserver(size); ro.observe(canvas);
@@ -499,11 +552,7 @@ function chunkStream(canvas, run) {
 function upsert(r) {
   const i = S.runs.findIndex((x) => x.id === r.id), old = S.runs[i];
   if (i < 0) S.runs.unshift(r); else S.runs[i] = r;
-  if (old && active(old) && !active(r)) {
-    lingering.set(r.id, true);
-    setTimeout(() => { lingering.delete(r.id); renderNow(); }, 4000);
-    toast(r.status === "done" ? title(r) + ". " + outcome(r) : heading(r) + ": " + outcome(r));
-  }
+  if (!active(r)) speeds.delete(r.id);
   if (old && old.phase !== r.phase && active(r)) load(); // a first backup creates its store
   return !old || old.status !== r.status || old.phase !== r.phase;
 }
@@ -527,11 +576,11 @@ function connect() {
   es.addEventListener("state", load);
   es.addEventListener("run", (e) => {
     const r = JSON.parse(e.data), changed = upsert(r);
-    if (changed) render(); else renderNow();
+    if (changed) render(); else tick(r);
     if (drawerRun && drawerRun.id === r.id) {
       const was = drawerRun.status;
-      drawerRun = { ...drawerRun, ...r, lines: drawerRun.lines, samples: drawerRun.samples };
-      if (was !== r.status) renderDrawer();
+      drawerRun = { ...drawerRun, ...r, watched: drawerRun.watched, lines: drawerRun.lines, samples: drawerRun.samples };
+      if (was !== r.status) renderDrawer(); else liveBlock(r);
     }
   });
   es.addEventListener("line", (e) => {
