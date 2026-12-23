@@ -19,6 +19,7 @@
   <div class="actions"><button id="practice-open" hidden>Practice</button><button class="primary" id="new-backup">Back up a folder</button></div>
 </header>
 <main>
+  <section class="health" aria-labelledby="h-health"><h2 id="h-health" class="quiet">Health</h2><span id="health-mark"></span><p id="health-line" role="status"></p><button id="health-open">See checks and trends</button></section>
   <section aria-labelledby="h-backups">
     <h2 id="h-backups">Backups</h2>
     <div id="backups"></div>
@@ -34,6 +35,7 @@
 </main>
 <footer id="dock" class="dock" aria-label="Current job"></footer>
 <dialog id="dlg" class="dlg"></dialog>
+<dialog id="health" class="drawer" aria-label="Health"></dialog>
 <dialog id="practice" class="drawer" aria-label="Practice"></dialog>
 <dialog id="view" class="drawer view" aria-label="Look inside"></dialog>
 <dialog id="drawer" class="drawer" aria-label="Job details"></dialog>

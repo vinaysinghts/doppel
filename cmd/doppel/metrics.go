@@ -10,6 +10,8 @@ import (
 
 	"github.com/vinaysinghts/doppel/internal/jobs"
 	"github.com/vinaysinghts/doppel/internal/metrics"
+	"github.com/vinaysinghts/doppel/internal/practice"
+	"github.com/vinaysinghts/doppel/internal/snapshot"
 )
 
 // fsyncWait is package-level because the code that knows it (a batch commit
@@ -39,6 +41,9 @@ type serverMetrics struct {
 	requests      *metrics.Counter
 	reqSeconds    *metrics.Histogram
 
+	trend   *trend        // may be nil
+	jobDone chan struct{} // tells trend that sizes may have changed
+
 	mu   sync.Mutex
 	seen map[string]jobs.Progress // per running job: how much was already counted
 }
@@ -46,9 +51,9 @@ type serverMetrics struct {
 var processStart = time.Now()
 
 func newServerMetrics(m *jobs.Manager) *serverMetrics {
-	s := &serverMetrics{seen: map[string]jobs.Progress{}}
+	s := &serverMetrics{seen: map[string]jobs.Progress{}, jobDone: make(chan struct{}, 1)}
 	r := &s.reg
-	s.jobs = r.Counter("doppel_jobs_total", "Finished jobs.", "kind", "status")
+	s.jobs = r.Counter("doppel_jobs_total", "Finished jobs. practice is true for test data (doppel serve -practice).", "kind", "status", "practice")
 	s.jobSeconds = r.Histogram("doppel_job_duration_seconds", "Run time of finished jobs, without the time queued.",
 		[]float64{1, 5, 15, 60, 300, 900, 3600, 14400}, "kind")
 	s.ingestRead = r.Counter("doppel_ingest_read_bytes_total", "Bytes read from source files by backups.")
@@ -57,7 +62,7 @@ func newServerMetrics(m *jobs.Manager) *serverMetrics {
 	s.gcFreed = r.Counter("doppel_gc_freed_bytes_total", "Bytes given back to the disk by garbage collection.")
 	s.orphans = r.Counter("doppel_ingest_orphans_total", "Chunks stored twice by concurrent writers. Should stay 0 (ADR 0015).")
 	s.fileErrors = r.Counter("doppel_job_file_errors_total", "Files a backup or restore could not process.", "kind")
-	s.damagedChunks = r.Counter("doppel_verify_damaged_chunks_total", "Bad or missing chunks found by verify.")
+	s.damagedChunks = r.Counter("doppel_verify_damaged_chunks_total", "Bad or missing chunks found by verify.", "practice")
 	s.requests = r.Counter("doppel_http_requests_total", "HTTP requests by route.", "route", "code")
 	s.reqSeconds = r.Histogram("doppel_http_request_duration_seconds", "HTTP request time by route, without event streams.",
 		[]float64{.001, .005, .025, .1, .5, 2.5, 10}, "route")
@@ -66,9 +71,10 @@ func newServerMetrics(m *jobs.Manager) *serverMetrics {
 	// whose first ever value is already 1.
 	for _, k := range []string{jobs.Ingest, jobs.Restore, jobs.GC, jobs.Verify, jobs.Forget} {
 		for _, st := range []string{jobs.Done, jobs.Failed, jobs.Canceled, jobs.Interrupted} {
-			s.jobs.Add(0, k, st)
+			s.jobs.Add(0, k, st, "false")
 		}
 	}
+	s.damagedChunks.Add(0, "false")
 	s.fileErrors.Add(0, jobs.Ingest)
 	s.fileErrors.Add(0, jobs.Restore)
 
@@ -101,6 +107,11 @@ func (s *serverMetrics) count(r jobs.Run, now jobs.Progress) {
 
 // JobFinished counts the outcome, and whatever came after the last progress line.
 func (s *serverMetrics) JobFinished(r jobs.Run) {
+	select {
+	case s.jobDone <- struct{}{}:
+	default: // it will look soon anyway
+	}
+	test := strconv.FormatBool(onTestData(r.Spec))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch r.Spec.Kind {
@@ -120,13 +131,23 @@ func (s *serverMetrics) JobFinished(r jobs.Run) {
 			s.gcFreed.Add(max(0, result(r, "freed_bytes")-result(r, "copied_bytes")))
 		}
 	case jobs.Verify:
-		s.damagedChunks.Add(result(r, "bad") + result(r, "missing"))
+		s.damagedChunks.Add(result(r, "bad")+result(r, "missing"), test)
 	}
 	delete(s.seen, r.ID)
-	s.jobs.Add(1, r.Spec.Kind, r.Status)
+	s.jobs.Add(1, r.Spec.Kind, r.Status, test)
 	if r.Started != nil { // not canceled while still queued
 		s.jobSeconds.Observe(r.Finished.Sub(*r.Started).Seconds(), r.Spec.Kind)
 	}
+}
+
+// onTestData reports whether a job worked on practice data only.
+func onTestData(s jobs.Spec) bool {
+	if s.Kind == jobs.Testdata || s.Kind == jobs.Damage || (s.Source != "" && practice.Folder(s.Source)) {
+		return true
+	}
+	snaps, err := snapshot.List(s.Store)
+	_, ok := practice.Store(snaps)
+	return err == nil && ok
 }
 
 // result reads a number from the job's final log line; 0 if it isn't there.
@@ -140,17 +161,20 @@ func result(r jobs.Run, field string) int64 {
 // so backups made from the terminal count too, and a restart loses nothing.
 func collectStores(m *jobs.Manager, set *metrics.Set) {
 	st := readState(m)
-	readable := map[string]bool{}
+	readable, test := map[string]bool{}, map[string]string{}
 	for _, x := range st.Stores {
 		up := 0.0
+		test[x.Path] = strconv.FormatBool(x.Practice)
 		if x.Error == "" {
 			up, readable[x.Path] = 1, true
 		}
-		set.Gauge("doppel_store_up", "1 if the store's folder can be read.", up, "store", x.Path)
+		set.Gauge("doppel_store_up", "1 if the store's folder can be read.", up, "store", x.Path, "practice", strconv.FormatBool(x.Practice))
 		if up == 0 {
 			continue // no numbers is honest; 0 bytes would be a false reading
 		}
-		g := func(name, help string, v float64) { set.Gauge(name, help, v, "store", x.Path) }
+		g := func(name, help string, v float64) {
+			set.Gauge(name, help, v, "store", x.Path, "practice", strconv.FormatBool(x.Practice))
+		}
 		g("doppel_store_log_bytes", "Size of the store's segment files.", float64(x.LogBytes))
 		g("doppel_store_segments", "Segment files in the store.", float64(x.Segments))
 		g("doppel_store_chunks", "Unique chunks, as of the last checkpoint.", float64(x.Chunks))
@@ -170,9 +194,11 @@ func collectStores(m *jobs.Manager, set *metrics.Set) {
 			s := p.Snapshots[n-1]
 			last, files, bytes = float64(s.Time.Unix()), float64(s.Files), float64(s.Bytes)
 		}
-		set.Gauge("doppel_backup_last_success_timestamp_seconds", "When the newest snapshot was taken; 0 = never.", last, "source", p.Source, "store", p.Store)
-		set.Gauge("doppel_backup_last_files", "Files in the newest snapshot.", files, "source", p.Source, "store", p.Store)
-		set.Gauge("doppel_backup_last_bytes", "Size of the newest snapshot before dedupe.", bytes, "source", p.Source, "store", p.Store)
+		if !p.Muted { // no age, so no alert about it
+			set.Gauge("doppel_backup_last_success_timestamp_seconds", "When the newest snapshot was taken; 0 = never.", last, "source", p.Source, "store", p.Store, "practice", strconv.FormatBool(p.Practice))
+		}
+		set.Gauge("doppel_backup_last_files", "Files in the newest snapshot.", files, "source", p.Source, "store", p.Store, "practice", strconv.FormatBool(p.Practice))
+		set.Gauge("doppel_backup_last_bytes", "Size of the newest snapshot before dedupe.", bytes, "source", p.Source, "store", p.Store, "practice", strconv.FormatBool(p.Practice))
 	}
 
 	inState := map[string]float64{jobs.Queued: 0, jobs.Running: 0}
@@ -199,9 +225,9 @@ func collectStores(m *jobs.Manager, set *metrics.Set) {
 		set.Gauge("doppel_jobs", "Jobs queued or running now.", n, "state", state)
 	}
 	for path := range readable {
-		set.Gauge("doppel_verify_last_success_timestamp_seconds", "When verify last passed, from the job history; 0 = never.", verified[path], "store", path)
+		set.Gauge("doppel_verify_last_success_timestamp_seconds", "When verify last passed, from the job history; 0 = never.", verified[path], "store", path, "practice", test[path])
 		if g, ok := garbage[path]; ok {
-			set.Gauge("doppel_store_garbage_bytes", "Garbage left after the last garbage collection. Not measured in between.", g, "store", path)
+			set.Gauge("doppel_store_garbage_bytes", "Garbage left after the last garbage collection. Not measured in between.", g, "store", path, "practice", test[path])
 		}
 	}
 }

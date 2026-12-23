@@ -189,6 +189,30 @@ func (h *Histogram) Observe(x float64, labels ...string) {
 	}
 }
 
+// Quantile estimates a percentile over all series since the start: the upper
+// bound of the bucket it falls in. With nothing observed it is 0. Prometheus
+// does better, because it can look at a period.
+func (h *Histogram) Quantile(q float64) float64 {
+	counts, total := make([]uint64, len(h.bounds)+1), uint64(0)
+	h.v.each(func(_ []string, x *hist) {
+		for i := range x.buckets {
+			n := x.buckets[i].Load()
+			counts[i] += n
+			total += n
+		}
+	})
+	if total == 0 {
+		return 0
+	}
+	need, seen := uint64(math.Ceil(q*float64(total))), uint64(0)
+	for i, b := range h.bounds {
+		if seen += counts[i]; seen >= need {
+			return b
+		}
+	}
+	return math.Inf(1)
+}
+
 // Set is one scrape's values.
 type Set struct{ families map[string]*family }
 

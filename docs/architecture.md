@@ -630,6 +630,20 @@ flowchart LR
   hit -- armed --> bad["error, delay, torn write,<br/>flipped bit, kill"]
 ```
 
+## 20. Health and trends
+
+[ADR 0026](decisions/0026-health-in-the-ui.md).
+
+```mermaid
+flowchart LR
+  st["readState:<br/>stores, snapshots, jobs"] --> chk[checkHealth] --> line[health line and panel]
+  st --> met["/metrics"] --> prom[Prometheus] --> alert[alerts]
+  prom --> graf[Grafana]
+  lim["limits: 7 d, 30 d, 10 GiB, 0.5 s"] -. "same, tested" .-> chk
+  lim -.-> alert
+  st -- "hourly, and after each job" --> tr[("trend.jsonl")] --> charts[trend charts]
+```
+
 ## Open questions (shown nowhere above yet)
 
 - **APFS clones and reflinks** appear as duplicates but share blocks, so deleting one may free little. (Hardlinks: solved in week 2, [ADR 0003](decisions/0003-exclude-hardlinks.md).)

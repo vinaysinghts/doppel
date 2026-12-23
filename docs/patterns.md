@@ -666,6 +666,23 @@ changes a pattern.
 - **Where:** `.doppel-testdata.json`.
 - **Why:** a tool that overwrites files must know that they are its own.
 
+## Health patterns
+
+### Level-triggered check
+- **Where:** `checkHealth` looks at the state now; the alerts look at changes
+  (edge-triggered).
+- **Why:** a check that asks "is it wrong now?" can't miss an event, and clears
+  by itself. Kubernetes controllers work the same way.
+
+### Single source of truth, enforced by a test
+- **Where:** `TestHealthAndAlertsUseTheSameLimits`.
+- **Why:** the limits live in Go and in YAML. A test is cheaper than generating one
+  from the other, and just as strict.
+
+### Downsampling
+- **Where:** `trend.put` keeps the last point of each hour.
+- **Why:** the size of the file depends on time, not on how many jobs run.
+
 ## Fault injection patterns
 
 ### Failpoint

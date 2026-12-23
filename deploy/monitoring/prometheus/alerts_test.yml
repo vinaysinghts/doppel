@@ -7,40 +7,40 @@ tests:
     # would keep restarting the alert's "for: 1h".
     interval: 1m
     input_series:
-      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/old",store="/s"}', values: "3600x10500"}
-      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/fresh",store="/s"}', values: "3600+60x10500"}
+      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/old",store="/s",practice="false"}', values: "3600x10500"}
+      - {series: 'doppel_backup_last_success_timestamp_seconds{source="/fresh",store="/s",practice="false"}', values: "3600+60x10500"}
     alert_rule_test:
       - {eval_time: 7d, alertname: BackupTooOld, exp_alerts: []}
       - eval_time: 171h
         alertname: BackupTooOld
         exp_alerts:
-          - exp_labels: {severity: critical, source: /old, store: /s}
+          - exp_labels: {severity: critical, source: /old, store: /s, practice: "false"}
             exp_annotations: {summary: "No backup of /old for over 7 days"}
 
   - name: the first failure ever is seen, because the counter was already there at 0
     interval: 1m
     input_series:
-      - {series: 'doppel_jobs_total{kind="gc",status="failed"}', values: "0x5 1x120"}
+      - {series: 'doppel_jobs_total{kind="gc",status="failed",practice="false"}', values: "0x5 1x120"}
     alert_rule_test:
       - {eval_time: 4m, alertname: JobFailed, exp_alerts: []}
       - eval_time: 10m
         alertname: JobFailed
         exp_alerts:
-          - exp_labels: {severity: warning, kind: gc, status: failed}
+          - exp_labels: {severity: warning, kind: gc, status: failed, practice: "false"}
             exp_annotations: {summary: "A gc job failed in the last hour"}
       - {eval_time: 90m, alertname: JobFailed, exp_alerts: []}
 
   - name: why the server creates every counter at 0 - born at 1, the failure is missed
     interval: 1m
     input_series:
-      - {series: 'doppel_jobs_total{kind="gc",status="failed"}', values: "_x5 1x120"}
+      - {series: 'doppel_jobs_total{kind="gc",status="failed",practice="false"}', values: "_x5 1x120"}
     alert_rule_test:
       - {eval_time: 10m, alertname: JobFailed, exp_alerts: []}
 
   - name: a server restart sets counters back to 0 and is not a failure
     interval: 1m
     input_series:
-      - {series: 'doppel_jobs_total{kind="gc",status="failed"}', values: "3x5 0x20"}
+      - {series: 'doppel_jobs_total{kind="gc",status="failed",practice="false"}', values: "3x5 0x20"}
     alert_rule_test:
       - {eval_time: 10m, alertname: JobFailed, exp_alerts: []}
 
@@ -56,3 +56,25 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning}
             exp_annotations: {summary: "p99 fsync wait is over 0.5 s: the disk is struggling"}
+
+  - name: breaking a practice store on purpose alerts nobody
+    interval: 1m
+    input_series:
+      - {series: 'doppel_jobs_total{kind="verify",status="failed",practice="true"}', values: "0x5 1x120"}
+      - {series: 'doppel_verify_damaged_chunks_total{practice="true"}', values: "0x5 2x120"}
+      - {series: 'doppel_store_up{store="/p",practice="true"}', values: "0x120"}
+    alert_rule_test:
+      - {eval_time: 10m, alertname: JobFailed, exp_alerts: []}
+      - {eval_time: 10m, alertname: BackupDamaged, exp_alerts: []}
+      - {eval_time: 60m, alertname: StoreUnreachable, exp_alerts: []}
+
+  - name: real damage does
+    interval: 1m
+    input_series:
+      - {series: 'doppel_verify_damaged_chunks_total{practice="false"}', values: "0x5 2x120"}
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BackupDamaged
+        exp_alerts:
+          - exp_labels: {severity: critical, practice: "false"}
+            exp_annotations: {summary: "verify found bad or missing chunks; open the verify job for the list"}

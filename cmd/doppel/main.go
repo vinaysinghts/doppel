@@ -38,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vinaysinghts/doppel/internal/faults"
 	"github.com/vinaysinghts/doppel/internal/runlog"
 	"github.com/vinaysinghts/doppel/internal/segment"
 	"github.com/vinaysinghts/doppel/internal/shared"
@@ -161,7 +162,11 @@ func openExisting(ctx context.Context, dir string, mode shared.Mode, logger *slo
 func openShared(logger *slog.Logger) func(string) (*store.Store, store.OpenReport, error) {
 	return func(dir string) (*store.Store, store.OpenReport, error) {
 		return store.Open(dir, store.Options{Logger: logger,
-			ObserveFsync: func(d time.Duration) { fsyncWait.Observe(d.Seconds()) }})
+			ObserveFsync: func(d time.Duration) {
+				if !faults.On(dir) { // a slow disk that we made up is not news
+					fsyncWait.Observe(d.Seconds())
+				}
+			}})
 	}
 }
 

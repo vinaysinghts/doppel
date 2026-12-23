@@ -4,7 +4,7 @@
 // file names are chosen by whoever made the files.
 
 const $ = (id) => document.getElementById(id);
-const S = { home: "", stores: [], plans: [], runs: [] };
+const S = { home: "", stores: [], plans: [], runs: [], health: [] };
 let filter = "all", openSnap = null, drawerRun = null, showAll = false;
 const wide = new Set();       // routes showing every snapshot
 const fresh = new Set();      // snapshots that just arrived: animate once
@@ -132,6 +132,7 @@ const runTime = (r) => (r.started ? (new Date(r.finished || Date.now()) - new Da
 function render() {
   const key = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
   $("practice-open").hidden = !S.practice;
+  renderHealthLine(); if ($("health").open) renderHealth();
   renderHeadline(); renderDock(); renderBackups(); renderStores(); renderActivity();
   if ($("practice").open) renderPractice();
   if (key && !document.querySelector("dialog[open]")) {
@@ -426,7 +427,7 @@ function gcDialog(s) {
 }
 $("new-backup").addEventListener("click", () => backupDialog());
 $("add-store").addEventListener("click", () => form("Add an existing store", [h("label", { class: "field" }, h("span", {}, "Store folder"), folderInput("path", "", "~/doppel-store"))], "Add store", (f) => api("POST", "/api/stores", { path: f.path.value })));
-for (const d of [$("dlg"), $("drawer"), $("view"), $("practice")]) d.addEventListener("click", (e) => { if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); } });
+for (const d of [$("dlg"), $("drawer"), $("view"), $("practice"), $("health")]) d.addEventListener("click", (e) => { if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); } });
 
 /* ---------- looking inside ---------- */
 
@@ -521,6 +522,90 @@ function segments(s) {
         h("p", { class: "soft" }, "Chunks of forgotten snapshots stay in the index until you reclaim space. To see how much that is, choose Reclaim space, then Only measure."))];
   });
 }
+
+/* ---------- health ---------- */
+
+const homely = (t) => (S.home ? t.replaceAll(S.home + "/", "~/") : t);
+function sign(level) {
+  const d = { ok: "M4 10l4 4 8-9", warn: "M10 4v7M10 15v.5", bad: "M5 5l10 10M15 5L5 15" }[level];
+  return h("svg", { class: "mark " + level, viewBox: "0 0 20 20", role: "img", "aria-label": { ok: "Fine", warn: "Look at this", bad: "Problem" }[level] }, h("path", { d }));
+}
+let healthKey = null;
+function renderHealthLine() {
+  const real = S.health, wrong = real.filter((c) => c.level !== "ok");
+  const dated = S.plans.filter((p) => !p.practice && !p.muted).length, verified = real.filter((c) => c.level === "ok" && c.title.endsWith("passed verify")).length;
+  const text = wrong.length ? (wrong.length > 1 ? `${num(wrong.length)} things need attention. ` : "") + homely(wrong[0].title) + "."
+    : real.length ? `All good. ${plural(dated, "folder")} backed up within 7 days, ${plural(verified, "store")} verified.` : "Nothing to check yet.";
+  const key = text + (wrong[0] ? wrong[0].level : real.length ? "ok" : "");
+  if (key === healthKey) return; // don't announce it again
+  healthKey = key;
+  $("health-line").textContent = text; $("health-line").title = text;
+  $("health-mark").replaceChildren(...(real.length ? [sign(wrong[0] ? wrong[0].level : "ok")] : []));
+}
+let trendStore = null, trendData = null;
+async function loadTrend() {
+  if (!S.stores.some((s) => s.path === trendStore)) trendStore = S.stores.length ? (S.stores.find((s) => !s.practice) || S.stores[0]).path : null;
+  const want = trendStore;
+  let got = [];
+  if (want) try { got = await api("GET", "/api/trend?store=" + encodeURIComponent(want)); } catch (e) { toast(e.message); }
+  if (want !== trendStore) return;
+  trendData = got;
+  if ($("health").open) drawTrend();
+}
+function renderHealth() {
+  const box = $("health"), scroll = box.scrollTop, wrong = S.health.filter((c) => c.level !== "ok"), fine = S.health.filter((c) => c.level === "ok");
+  const kept = box.querySelector("#trend") || h("section", { id: "trend", class: "panel" });
+  const row = (c) => {
+    const go = { details: ["See the job", () => openDrawer(c.run)], verify: ["Verify", () => attempt(submit({ kind: "verify", store: c.store }))], ingest: ["Back up now", () => attempt(submit({ kind: "ingest", store: c.store, source: c.source }))] }[c.fix];
+    const live = go && c.fix !== "details" && S.runs.some((r) => active(r) && r.spec.kind === c.fix && r.spec.store === c.store && (c.fix === "verify" || r.spec.source === c.source));
+    const plan = c.source && !["details"].includes(c.fix) && S.plans.find((p) => p.source === c.source && p.store === c.store);
+    return h("li", {}, sign(c.level), h("div", {}, h("p", {}, homely(c.title)), c.detail && h("p", { class: "soft" }, homely(c.detail)),
+      plan && h("button", { class: "link", onclick: () => attempt(api("POST", "/api/reminder", { Source: plan.source, Store: plan.store, Off: !plan.muted })) }, plan.muted ? "Remind me when it is old" : "Don't remind me about this folder")),
+      go && h("button", { disabled: live, onclick: go[1] }, live ? "Working" : go[0]));
+  };
+  box.replaceChildren(h("div", {},
+    h("div", { class: "drawer-head" }, h("div", {}, h("h2", {}, "Health"), h("p", { class: "soft" }, "The same checks as the Prometheus alerts" + (S.stores.some((s) => s.practice) ? ". Practice stores are left out." : "."))), h("button", { onclick: () => box.close() }, "Close")),
+    h("section", {}, h("h3", {}, "Needs attention"), wrong.length ? h("ul", { class: "checks" }, wrong.map(row)) : h("p", { class: "soft" }, "Nothing.")),
+    h("section", {}, h("h3", {}, "Fine"), fine.length ? h("ul", { class: "checks" }, fine.map(row)) : h("p", { class: "soft" }, "Nothing has been checked yet.")),
+    kept));
+  box.scrollTop = scroll;
+}
+function drawTrend() {
+  const box = $("trend"); if (!box || !trendData) return;
+  if (!trendStore) { box.replaceChildren(h("h3", {}, "Over time"), h("p", { class: "soft" }, "Charts appear once there is a store.")); return; }
+  const pick = h("select", { onchange: (e) => { trendStore = e.target.value; loadTrend(); } }, S.stores.map((s) => h("option", { value: s.path }, tidy(s.path)))); pick.value = trendStore;
+  const pts = trendData;
+  const more = pts.length < 2 ? [h("p", { class: "soft" }, "The charts need two points at least an hour apart. doppel saves the sizes every hour while it runs, and after each job.")] : [
+    lines("Store size", pts, [["disk", "On disk", "var(--new)"], ["logical", "Without dedupe", "var(--dup)"]]),
+    pts.some((p) => p.disk_free >= 0) && lines("Free space on its disk", pts.filter((p) => p.disk_free >= 0), [["disk_free", "Free", "var(--both)"]])];
+  box.replaceChildren(h("h3", {}, "Over time"), h("label", { class: "field" }, h("span", {}, "Store"), pick), ...more.filter(Boolean),
+    h("p", { class: "soft" }, "For speed, fsync times and long history, there is a Grafana dashboard: see Monitoring in the README."));
+}
+// lines draws one chart with one axis, a readout for the point under the
+// pointer, and the same numbers as a table.
+function lines(name, pts, series) {
+  const W = 600, H = 150, t0 = +new Date(pts[0].t), t1 = +new Date(pts[pts.length - 1].t), max = Math.max(1, ...pts.flatMap((p) => series.map(([k]) => p[k]))) * 1.05;
+  const X = (p) => (t1 > t0 ? ((new Date(p.t) - t0) / (t1 - t0)) * W : W), Y = (v) => H - (v / max) * H, last = pts[pts.length - 1];
+  const cross = h("line", { class: "cross", y1: 0, y2: H, visibility: "hidden" }), read = h("p", { class: "read soft", role: "status" });
+  const say = (p, now) => { read.replaceChildren((now ? "Latest, " : "") + when(p.t) + ": ", ...series.flatMap(([k, label], i) => [i ? ", " : "", label.toLowerCase() + " ", h("b", {}, bytes(p[k]))])); };
+  say(last, true);
+  let at = pts.length - 1;
+  const show = (i) => { at = Math.max(0, Math.min(pts.length - 1, i)); const x = X(pts[at]); cross.setAttribute("x1", x); cross.setAttribute("x2", x); cross.setAttribute("visibility", "visible"); say(pts[at]); };
+  const hide = () => { cross.setAttribute("visibility", "hidden"); at = pts.length - 1; say(last, true); };
+  const svg = h("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", tabindex: 0, role: "img", "aria-label": `${name}: ` + series.map(([k, l]) => `${l} from ${bytes(pts[0][k])} to ${bytes(last[k])}`).join(", ") + ". Arrow keys read out points.",
+    onpointermove: (e) => { const b = svg.getBoundingClientRect(), x = ((e.clientX - b.left) / b.width) * W; let best = 0; pts.forEach((p, i) => { if (Math.abs(X(p) - x) < Math.abs(X(pts[best]) - x)) best = i; }); show(best); },
+    onpointerleave: hide, onblur: hide, onkeydown: (e) => { const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (d) { e.preventDefault(); show(at + d); } } },
+    [0, 0.5, 1].map((f) => h("line", { x1: 0, x2: W, y1: H * f, y2: H * f })), cross,
+    series.map(([k, , c]) => h("path", { d: pts.map((p, i) => (i ? "L" : "M") + X(p).toFixed(1) + " " + Y(p[k]).toFixed(1)).join(""), style: "stroke:" + c })));
+  const ends = series.map(([k, label, c]) => ({ label, c, v: last[k], y: (100 * Y(last[k])) / H })).sort((a, b) => a.y - b.y);
+  if (ends.length > 1 && ends[1].y - ends[0].y < 26) { const mid = Math.min(87, Math.max(13, (ends[0].y + ends[1].y) / 2)); ends[0].y = mid - 13; ends[1].y = mid + 13; }
+  const some = pts.length > 12 ? pts.filter((_, i) => i % Math.ceil(pts.length / 12) === 0 || i === pts.length - 1) : pts;
+  return h("div", { class: "trend" }, h("h4", { style: "margin:0;font-weight:600" }, name),
+    h("div", { class: "plot" }, svg, h("small", { style: "top:0" }, bytes(max)), h("small", { style: "top:50%" }, bytes(max / 2)), ends.map((e) => h("b", { style: `top:${e.y}%` }, h("span", { class: "key", style: "--c:" + e.c }, e.label)))),
+    h("div", { class: "ends" }, h("span", {}, when(pts[0].t)), h("span", {}, when(last.t))), read,
+    h("details", {}, h("summary", {}, "As a table"), h("table", {}, h("tr", {}, h("th", {}, "Time"), series.map(([, l]) => h("th", {}, l))), some.map((p) => h("tr", {}, h("td", {}, when(p.t)), series.map(([k]) => h("td", {}, bytes(p[k]))))))));
+}
+$("health-open").addEventListener("click", () => { renderHealth(); $("health").showModal(); drawTrend(); loadTrend(); });
 
 /* ---------- logs ---------- */
 
@@ -860,6 +945,7 @@ function connect() {
       if (was !== r.status) renderDrawer(); else liveBlock(r);
     }
     if ($("practice").open && !active(r)) refreshFaults();
+    if ($("health").open && !active(r)) setTimeout(loadTrend, 300);
   });
   es.addEventListener("line", (e) => {
     const d = JSON.parse(e.data);
@@ -879,4 +965,5 @@ function connect() {
   es.onerror = () => { $("conn").hidden = false; if (es.readyState === EventSource.CLOSED) setTimeout(connect, 2000); };
 }
 setInterval(() => { if (!document.hidden && !document.querySelector("dialog[open]")) render(); }, 60000); // "5 minutes ago" moves on
+setInterval(() => { if (!document.hidden) load(); }, 600000); // backups get old while nothing happens
 connect();

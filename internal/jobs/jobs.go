@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -169,6 +170,7 @@ type Plan struct {
 type config struct {
 	Stores []string `json:"stores"`
 	Plans  []Plan   `json:"plans"`
+	Muted  []Plan   `json:"muted,omitempty"` // no reminder when their backup is old
 }
 
 // Event is pushed to subscribers. Type is "run" (a Run summary), "line" or
@@ -301,6 +303,11 @@ func (m *Manager) RemoveStore(path string) {
 			c.Plans = append(c.Plans, p)
 		}
 	}
+	for _, p := range m.cfg.Muted {
+		if p.Store != path {
+			c.Muted = append(c.Muted, p)
+		}
+	}
 	m.cfg = c
 	m.saveConfig()
 	m.publish("state", struct{}{})
@@ -311,6 +318,25 @@ func (m *Manager) Config() (stores []string, plans []Plan) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string{}, m.cfg.Stores...), append([]Plan{}, m.cfg.Plans...)
+}
+
+// Mute turns the reminder for an old backup off or on again.
+func (m *Manager) Mute(p Plan, off bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg.Muted = slices.DeleteFunc(m.cfg.Muted, func(q Plan) bool { return q == p })
+	if off {
+		m.cfg.Muted = append(m.cfg.Muted, p)
+	}
+	m.saveConfig()
+	m.publish("state", struct{}{})
+}
+
+// Muted returns the plans without a reminder.
+func (m *Manager) Muted() []Plan {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.cfg.Muted)
 }
 
 // Runs returns every run without output, newest first.

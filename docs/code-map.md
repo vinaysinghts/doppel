@@ -221,6 +221,14 @@ opened ([`store.Open`](../internal/store/store.go#L129)).
 | Arm a fault | `armFault` (internal/api/faults.go) | `faults.Arm`; it fires in `faults.Hit` |
 | Logs | `serveLogs` (cmd/doppel/logs.go) | `runlog.Read`, `runlog.Bundle` |
 
+## 3h. Health and trends
+
+| You see | Comes from | Which uses |
+|---|---|---|
+| Health line and panel | `renderHealthLine`, `renderHealth` (app.js) | `checkHealth` (cmd/doppel/health.go), sent with `/api/state` |
+| Trend charts | `lines` (app.js) | `trend.of` through `/api/trend`; `trend.watch` fills it |
+| Don't remind me | `POST /api/reminder` | `jobs.Manager.Mute` |
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |

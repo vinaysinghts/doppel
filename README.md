@@ -38,6 +38,8 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
 
   ![One file, chunk by chunk, and the files that share a chunk](docs/look-inside.png)
 
+- Health in the UI: old or missing backups, damage, low disk space, and how
+  stores grow ([ADR 0026](docs/decisions/0026-health-in-the-ui.md)).
 - Monitoring: `doppel serve` reports Prometheus metrics at `/metrics`.
   [`deploy/monitoring`](deploy/monitoring) starts Prometheus with tested alert
   rules and a Grafana dashboard

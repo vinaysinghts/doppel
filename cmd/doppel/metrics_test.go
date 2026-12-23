@@ -54,11 +54,11 @@ func scrape(t *testing.T, srv *httptest.Server) map[string]float64 {
 func TestMetricsFollowRealJobs(t *testing.T) {
 	srv, m := startUI(t)
 	tree, st := makeTree(t), filepath.Join(t.TempDir(), `st"ore`) // a quote must survive
-	label := `{store="` + strings.ReplaceAll(st, `"`, `\"`) + `"}`
+	label := `{store="` + strings.ReplaceAll(st, `"`, `\"`) + `",practice="false"}`
 	plan := `{source="` + tree + `",` + label[1:]
 
 	before := scrape(t, srv)
-	for _, k := range []string{`doppel_jobs_total{kind="ingest",status="failed"}`, `doppel_ingest_orphans_total`, `doppel_jobs{state="running"}`} {
+	for _, k := range []string{`doppel_jobs_total{kind="ingest",status="failed",practice="false"}`, `doppel_ingest_orphans_total`, `doppel_jobs{state="running"}`} {
 		if v, ok := before[k]; !ok || v != 0 {
 			t.Errorf("%s: %v, present %v; want 0 before any job", k, v, ok)
 		}
@@ -92,13 +92,13 @@ func TestMetricsFollowRealJobs(t *testing.T) {
 	runJob(t, srv, m, map[string]any{"kind": "restore", "store": st, "snapshot": snapID(t, srv), "to": tree}) // refuses: files exist
 	two := scrape(t, srv)
 	for k, want := range map[string]float64{
-		`doppel_jobs_total{kind="ingest",status="done"}`:    2,
-		`doppel_jobs_total{kind="verify",status="done"}`:    1,
-		`doppel_jobs_total{kind="restore",status="failed"}`: 1,
-		`doppel_job_duration_seconds_count{kind="ingest"}`:  2,
-		`doppel_ingest_read_bytes_total`:                    one["doppel_ingest_read_bytes_total"],
-		`doppel_verify_damaged_chunks_total`:                0,
-		`doppel_store_garbage_bytes` + label:                0,
+		`doppel_jobs_total{kind="ingest",status="done",practice="false"}`:    2,
+		`doppel_jobs_total{kind="verify",status="done",practice="false"}`:    1,
+		`doppel_jobs_total{kind="restore",status="failed",practice="false"}`: 1,
+		`doppel_job_duration_seconds_count{kind="ingest"}`:                   2,
+		`doppel_ingest_read_bytes_total`:                                     one["doppel_ingest_read_bytes_total"],
+		`doppel_verify_damaged_chunks_total{practice="false"}`:               0,
+		`doppel_store_garbage_bytes` + label:                                 0,
 	} {
 		if got, ok := two[k]; !ok || got != want {
 			t.Errorf("%s = %v (present %v), want %v", k, got, ok, want)

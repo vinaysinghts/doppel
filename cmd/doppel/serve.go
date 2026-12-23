@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -85,6 +86,8 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	mt := newServerMetrics(m)
+	mt.trend = newTrend(trendPath(*stateDir), time.Now())
+	go mt.trend.watch(ctx, m, mt.jobDone)
 	var metricsSrv *http.Server
 	if *metricsAddr != "" {
 		mln, err := net.Listen("tcp", *metricsAddr)
@@ -161,6 +164,7 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, pract
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		st := readState(m)
 		st.Practice = practiceMode
+		st.Health = checkHealth(st, time.Now(), fsyncWait.Quantile(0.99))
 		reply(w, 200, st)
 	})
 	mux.HandleFunc("GET /api/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -222,6 +226,23 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, pract
 		reply(w, 200, struct{}{})
 	})
 	mux.HandleFunc("GET /api/folders", listFolders)
+	mux.HandleFunc("GET /api/trend", func(w http.ResponseWriter, r *http.Request) {
+		out := []trendPoint{}
+		if mt.trend != nil {
+			out = mt.trend.of(r.URL.Query().Get("store"))
+		}
+		reply(w, 200, out)
+	})
+	mux.HandleFunc("POST /api/reminder", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Source, Store string
+			Off           bool
+		}
+		if decode(w, r, &req) {
+			m.Mute(jobs.Plan{Source: req.Source, Store: req.Store}, req.Off)
+			reply(w, 200, struct{}{})
+		}
+	})
 	serveLogs(mux, func() []string { s, _ := m.Config(); return s })
 	mux.HandleFunc(eventsRoute, func(w http.ResponseWriter, r *http.Request) { events(m, w, r) })
 	v1 := api.New(stores, func() []string { s, _ := m.Config(); return s })
@@ -450,6 +471,7 @@ type planInfo struct {
 	Store     string     `json:"store"`
 	Snapshots []snapInfo `json:"snapshots"` // oldest first
 	Practice  bool       `json:"practice"`  // the source is test data
+	Muted     bool       `json:"muted"`     // no reminder when the backup is old
 }
 
 type storeInfo struct {
@@ -468,6 +490,7 @@ type state struct {
 	Plans    []planInfo  `json:"plans"`
 	Runs     []jobs.Run  `json:"runs"`
 	Practice bool        `json:"practice"` // doppel serve -practice
+	Health   []check     `json:"health"`
 }
 
 // readState collects everything the page shows. It never opens a store, so it
@@ -476,6 +499,7 @@ type state struct {
 // the terminal show up too.
 func readState(m *jobs.Manager) state {
 	stores, plans := m.Config()
+	muted := m.Muted()
 	st := state{Stores: []storeInfo{}, Plans: []planInfo{}, Runs: m.Runs()}
 	st.Home, _ = os.UserHomeDir()
 	at := map[jobs.Plan]int{}
@@ -484,7 +508,7 @@ func readState(m *jobs.Manager) state {
 		if !ok {
 			i = len(st.Plans)
 			at[p] = i
-			st.Plans = append(st.Plans, planInfo{Source: p.Source, Store: p.Store, Snapshots: []snapInfo{}, Practice: practice.Folder(p.Source)})
+			st.Plans = append(st.Plans, planInfo{Source: p.Source, Store: p.Store, Snapshots: []snapInfo{}, Practice: practice.Folder(p.Source), Muted: slices.Contains(muted, p)})
 		}
 		return &st.Plans[i]
 	}

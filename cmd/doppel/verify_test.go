@@ -60,7 +60,7 @@ func TestVerifyCountsAllDamage(t *testing.T) {
 	if r.Status != "failed" || result(r, "bad") != 2 || result(r, "missing") < 1 || result(r, "records") < 3 {
 		t.Fatalf("status %s, bad %d, missing %d, records %d", r.Status, result(r, "bad"), result(r, "missing"), result(r, "records"))
 	}
-	if n := scrape(t, srv)["doppel_verify_damaged_chunks_total"]; n < 2 {
+	if n := scrape(t, srv)[`doppel_verify_damaged_chunks_total{practice="false"}`]; n < 2 {
 		t.Errorf("damage metric is %v: the alert would stay silent", n)
 	}
 }

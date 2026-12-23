@@ -30,7 +30,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "(time() - doppel_backup_last_success_timestamp_seconds) and doppel_backup_last_success_timestamp_seconds > 0",
+     "expr": "(time() - doppel_backup_last_success_timestamp_seconds{practice=\"false\"}) and doppel_backup_last_success_timestamp_seconds{practice=\"false\"} > 0",
      "legendFormat": "{{source}}",
      "datasource": {
       "type": "prometheus",
@@ -95,7 +95,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "(time() - doppel_verify_last_success_timestamp_seconds) and doppel_verify_last_success_timestamp_seconds > 0",
+     "expr": "(time() - doppel_verify_last_success_timestamp_seconds{practice=\"false\"}) and doppel_verify_last_success_timestamp_seconds{practice=\"false\"} > 0",
      "legendFormat": "{{store}}",
      "datasource": {
       "type": "prometheus",
@@ -160,7 +160,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(increase(doppel_jobs_total{status=\"failed\"}[1d]))",
+     "expr": "sum(increase(doppel_jobs_total{status=\"failed\",practice=\"false\"}[1d]))",
      "legendFormat": "",
      "datasource": {
       "type": "prometheus",
@@ -221,7 +221,7 @@
    "targets": [
     {
      "refId": "A",
-     "expr": "sum(doppel_store_snapshot_bytes) / sum(doppel_store_log_bytes)",
+     "expr": "sum(doppel_store_snapshot_bytes{practice=\"false\"}) / sum(doppel_store_log_bytes{practice=\"false\"})",
      "legendFormat": "",
      "datasource": {
       "type": "prometheus",

@@ -136,6 +136,9 @@ func List(dir string) []Rule {
 	return out
 }
 
+// On reports whether any fault is set for a folder.
+func On(dir string) bool { return armed.Load() > 0 && len(List(dir)) > 0 }
+
 // Disarm removes the rules for a folder: one, or all with id "". It returns how
 // many there were.
 func Disarm(dir, id string) int {
