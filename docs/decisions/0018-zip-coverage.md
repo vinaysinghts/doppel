@@ -33,8 +33,9 @@ dedupe saved about 94 GiB. Beside the photos were 73 GiB of cloud downloads in
 
 ## Measured: how chunks match inside a compressed zip
 All 2102 files in those zips are marked deflated, yet chunks still matched.
-Photos can't be compressed further, so deflate copied them unchanged in "raw
-blocks" of 32 KiB, each behind a 5-byte header (72.6 of 73.0 GiB). A chunk that
+Deflate had copied the data unchanged in "raw blocks" of 32 KiB, each behind a
+5-byte header (72.6 of 73.0 GiB). It does that when data doesn't shrink, or
+when it is told not to try; we don't know which. A chunk that
 holds no header equals the chunk from the original file; one that spans a
 header doesn't. With random data cut the same way, our 4/16/128 KiB chunks
 match 38%, and 2/8/64 KiB chunks 68%.

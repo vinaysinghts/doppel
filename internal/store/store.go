@@ -106,6 +106,14 @@ type Store struct {
 // store (ADR 0006: never chosen automatically).
 func Fingerprint(data []byte) segment.Fingerprint { return sha256.Sum256(data) }
 
+// Exists reports whether dir holds a store. Open creates one if not, which is
+// wrong for commands that only make sense on an existing store: a mistyped
+// path would verify as "0 bad".
+func Exists(dir string) bool {
+	st, err := os.Stat(filepath.Join(dir, logDir))
+	return err == nil && st.IsDir()
+}
+
 // Open opens or creates a store in dir.
 func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	start := time.Now()
@@ -387,6 +395,15 @@ func (s *Store) Scan(fn func(segment.Location, segment.Fingerprint) error) error
 // Read reads one record by location (for verification tools).
 func (s *Store) Read(loc segment.Location) (segment.Fingerprint, []byte, error) {
 	return s.log.Read(loc)
+}
+
+// Segments lists the log's segment files, oldest first.
+func (s *Store) Segments() ([]segment.SegmentInfo, error) { return s.log.Segments() }
+
+// CheckSegment reads one whole segment, reporting damage without stopping at
+// it. See segment.Log.CheckSegment.
+func (s *Store) CheckSegment(id uint32, buf []byte, fn func(segment.Location, segment.Fingerprint, []byte, error) error) ([]byte, error) {
+	return s.log.CheckSegment(id, buf, fn)
 }
 
 // Lookup returns where fp is stored.

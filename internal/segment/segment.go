@@ -32,10 +32,13 @@ var (
 	ErrCorrupt = errors.New("segment: corrupt record")
 )
 
-// Location says where a record lives. The index stores these.
+// Location says where a record lives. The index keeps one per chunk in memory,
+// so the 8-byte field comes first: with it in the middle, alignment padding
+// makes this 24 bytes instead of 16. The order on disk is separate and fixed
+// (package index).
 type Location struct {
-	Segment uint32 // file number
 	Offset  int64  // of the record header within the file
+	Segment uint32 // file number
 	Length  uint32 // of the data
 }
 

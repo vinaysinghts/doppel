@@ -109,7 +109,7 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "doppel: snapshot: %v\n", err)
 		return 1
 	}
-	s, err := openStore(*dir, logger, stdout)
+	s, err := openExisting(*dir, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1

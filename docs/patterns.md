@@ -568,6 +568,13 @@ changes a pattern.
 
 ---
 
+### Report and continue
+- **Where:** `segment.CheckSegment`, per-file errors in `dupes.Find` and ingest.
+- **Why:** a checker that stops at the first problem hides how big the problem
+  is. Collect every finding, then fail at the end.
+
+---
+
 ## Process patterns
 
 ### Architecture decision records (ADRs)

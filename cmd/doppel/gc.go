@@ -80,7 +80,7 @@ func gc(args []string, stdout, stderr io.Writer) int {
 	}
 	defer stopProf()
 
-	s, err := openStore(*dir, logger, stdout)
+	s, err := openExisting(*dir, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1

@@ -194,6 +194,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `cmd/doppel/gc.go` | `main` | `forget`, `gc` | Forget snapshots; run mark-and-sweep GC (ADR 0014) |
 | `cmd/doppel/serve.go` | `main` | `serve`, `guard`, `newHandler`, `events`, `runRequest.spec`, `cleanPath`, `inside`, `readState`, `listFolders` | HTTP API and web UI (ADR 0016) |
 | `cmd/doppel/metrics.go` | `main` | `newServerMetrics`, `JobProgress`, `JobFinished`, `collectStores`, `collectRuntime`, `handler`, `measure` | What doppel reports to Prometheus (ADR 0017) |
+| `cmd/doppel/verify.go` | `main` | `verify` | Check every record in parallel, then every snapshot (ADR 0019) |
 | `cmd/doppel/web/` | | `index.html`, `style.css`, `app.js` | The page: sections, dialogs, job details, chunk animation |
 | `cmd/doppel/restore.go` | `main` | `snapshots`, `pickSnapshot`, `restore`, `restoreFile` | List snapshots; restore files verified chunk by chunk | Store a folder as deduplicated chunks; inspect and verify the store |
 | `cmd/doppel/prof.go` | `main` | `profFlags`, `addProfFlags`, `start`, `writeProfile`, `runtimeAttrs` | Profilers behind flags, live pprof server, runtime health numbers (ADR 0012) |
@@ -220,6 +221,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `internal/jobs/jobs.go` | `jobs` | `Spec`, `Run`, `Manager`, `Submit`, `dispatch`, `run`, `line`, `Cancel`, `Close`, `Subscribe`, `Observe` | Queue per store, progress from logs, history |
 | `internal/metrics/metrics.go` | `metrics` | `Registry`, `Counter`, `Histogram`, `Set.Gauge`, `Collect`, `Write` | Counters, histograms and the Prometheus text format |
 | `internal/zips/zips.go` | `zips` | `Check`, `Zip.Covered` | Is every file in a zip also outside it? |
+| `internal/segment/check.go` | `segment` | `CheckSegment`, `recordSize`, `nextValid` | Read a segment once, in a small window, and continue after damage |
 | `internal/manifest/manifest.go` | `manifest` | `Entry`, `Writer`, `NewWriter`, `Add`, `Close`, `Reader`, `NewReader`, `Next`, `ReadAll` | Sorted binary file list: path, metadata, chunk fingerprints |
 | `internal/snapshot/snapshot.go` | `snapshot` | `Snapshot`, `NewID`, `WriteManifest`, `OpenManifest`, `chunkReader`, `Save`, `List`, `Load`, `Latest`, `LiveSet`, `Forget` | Manifest in and out of the store; snapshot JSON as commit point |
 | `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
@@ -369,6 +371,11 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestCoveredAndNot` | zips_test.go | stored and compressed zips covered; one extra file, or one changed byte, is not |
 | `TestZipsDoNotCoverEachOther` | zips_test.go | two zips with the same photo and no copy outside: neither is covered |
 | `TestDoubtMeansNotCovered` | zips_test.go | damaged, cut, locked and fake zips are never covered |
+| `TestCheckSegment` | segment check_test.go | damage in data, name, length or start of a record: that record is reported, all others still found |
+| `TestVerifyCountsAllDamage` | cmd/doppel verify_test.go | two flipped bytes: both counted, and the damage metric moves |
+| `TestVerifyFindsLostSegment` | cmd/doppel verify_test.go | a deleted segment file fails verify |
+| `TestCommandsRefuseMissingStore` | cmd/doppel verify_test.go | a mistyped path is an error, and no store is created |
+| `TestLocationHasNoPadding` | segment check_test.go | an index entry stays small |
 | `TestTextFormat` | internal/metrics metrics_test.go | exact output, inclusive and cumulative buckets |
 | `TestHostileLabelValues` | internal/metrics metrics_test.go | quotes, newlines and bad UTF-8 in a folder name can't break the scrape |
 | `alerts_test.yml` | deploy/monitoring/prometheus | when each main alert fires, and when it must not (run by promtool) |
