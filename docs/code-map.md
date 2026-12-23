@@ -147,7 +147,7 @@ flowchart TD
 | --- | --- | --- |
 | 1 | [`Open` :108](../internal/segment/segment.go#L108) | List `seg-*.log`, open each; none → [`startSegment` :234](../internal/segment/segment.go#L234) creates segment 1 and fsyncs the directory. |
 | 2 | [`recoverTail` :167](../internal/segment/segment.go#L167) | [`decode` :59](../internal/segment/record.go#L59) records in the last segment until one fails. Clean end → done. |
-| 3 | `recoverTail` | Bad record: look for valid ones after it. None → torn tail. Some → Strict returns ErrCorrupt; default saves the tail to `.dropped-OFFSET`. Then truncate and fsync. |
+| 3 | `recoverTail` | Bad record: [`nextValid`](../internal/segment/check.go) follows its length, else searches. Found → skip the range, keep the rest, continue in a new segment. Nothing → unfinished write, cut; unless the checkpoint says it was durable. fsync (ADR 0024). |
 | 4 | [`Put` :331](../internal/segment/segment.go#L331) → [`append` :270](../internal/segment/segment.go#L270) | Under `mu`: if the record won't fit, [`rotate` :307](../internal/segment/segment.go#L307) (fsync old, new file, fsync dir). [`encode` :47](../internal/segment/record.go#L47) into the reused buffer, one `WriteAt` at `size`. Returns the Location and logical end position. |
 | 5 | [`syncTo` :345](../internal/segment/segment.go#L345) | Already durable → return. Else queue on `syncMu`; check again (a leader may have covered us); snapshot `active` and `written`; fsync outside `mu` so appends continue; raise `durable`. |
 | 6 | `syncTo` | fsync error → `failed` set; every later call returns it (fsyncgate). |
@@ -192,6 +192,24 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `doppel testdata` | cmd/doppel/testdata.go | nothing else in doppel, on purpose |
 | Look inside a snapshot | `browse`, `file`, `chunkInfo` (app.js) | internal/api/view.go: `tree`, `layout`, `users` |
 | Look inside a store | `segments` (app.js) | internal/api/view.go: `segments` → `store.Each` |
+
+## 3f. `doppel restore`, from a file name to an offset
+
+| # | Where | What happens |
+|---|---|---|
+| 1 | [`pickSnapshot`](../cmd/doppel/restore.go#L51) | Read `snapshots/ID.json`. It lists the hashes of the chunks that hold the manifest (the file list). |
+| 2 | [`OpenManifest`](../internal/snapshot/snapshot.go#L89) → [`chunkReader.Read`](../internal/snapshot/snapshot.go#L109) | Fetch those chunks with `store.Get`, like any other chunk. |
+| 3 | [`Reader.Next`](../internal/manifest/manifest.go#L144) | One entry per file: path, size, mode, time, and its chunk hashes **in file order**. |
+| 4 | [`restore`](../cmd/doppel/restore.go#L73) | Keep the entries that start with `-only`. A folder is just a prefix. `Use` every chunk so GC leaves it alone. |
+| 5 | [`restoreFile`](../cmd/doppel/restore.go#L238) | One worker per file. For each hash, in order: get the chunk, append it to `NAME.doppel-tmp`. |
+| 6 | [`Store.Get`](../internal/store/store.go#L418) → [`Index.Get`](../internal/index/index.go#L82) | Hash → `Location` (segment, offset, length) from the map in memory. **This is where the segment and offset come from.** |
+| 7 | [`Log.Read`](../internal/segment/segment.go#L414) | One `ReadAt` of 44 + length bytes at that offset. No searching. |
+| 8 | [`decode`](../internal/segment/record.go#L59), then `Store.Get` | Check the CRC, then that the SHA-256 of the data is the hash we asked for. |
+| 9 | `restoreFile` | Size matches the manifest → mode, time, rename to the real name. |
+
+The index gets its locations from [`Batch.Commit`](../internal/store/store.go#L364)
+when a chunk is stored, and from the checkpoint and the log when the store is
+opened ([`store.Open`](../internal/store/store.go#L129)).
 
 ## 4. Files at a glance
 
@@ -322,7 +340,13 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestRotationAcrossSegments` | segment_test.go | records span many segments; Scan after reopen returns all, in order |
 | `TestTornTailEveryCut` | segment_test.go | cut at every byte of the last record → 4 kept, next write lands at the cut |
 | `TestGarbageTailIsTruncated` | segment_test.go | zeros after the end are cut off |
-| `TestMidLogCorruption` | segment_test.go | bad record + valid after: Strict refuses; default saves the tail and reports |
+| `TestRecovery` | recover_test.go | 12 kinds of damage: what is kept, cut, reported; the second Open is quiet |
+| `TestRecoveryIgnoresRecordsInsideChunks` | recover_test.go | records inside a damaged chunk aren't taken for the log's own |
+| `TestOpenMakesFoundRecordsDurable` | recover_test.go | Open fsyncs what the checkpoint doesn't cover |
+| `FuzzRecovery` | recover_test.go | any damaged byte costs exactly one record |
+| `TestDamagedChunkHeals` | store damage_test.go | a damaged chunk is stored again, not deduplicated |
+| `TestRebuildSkipsDamageInOldSegments` | store damage_test.go | lost checkpoint + bad byte: the store still opens |
+| `TestGCAfterHealing` | store damage_test.go | GC waits until damaged chunks are stored again |
 | `TestReadDetectsCorruption` | segment_test.go | Read and Scan return ErrCorrupt for a damaged record |
 | `TestGroupCommitSharesFsyncs` | segment_test.go | 32 writers on a slow disk: far fewer fsyncs than Puts, all readable |
 | `TestFsyncFailureIsSticky` | segment_test.go | after a failed fsync the log refuses work even when the disk "recovers" |

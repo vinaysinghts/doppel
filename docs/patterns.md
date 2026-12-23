@@ -7,7 +7,7 @@ changes a pattern.
 | Week | Patterns added |
 | --- | --- |
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
-| 3 | Append-only log, segmented log, checksummed framing, group commit (leader/follower), write-then-ack, data before pointer, fail-stop on fsync error, point-in-time recovery, crash-injection test, exhaustive truncation test |
+| 3 | Append-only log, segmented log, checksummed framing, group commit (leader/follower), write-then-ack, data before pointer, fail-stop on fsync error, skip-and-continue recovery, durable watermark, crash-injection test, exhaustive truncation test |
 | 3 | Rebuildable cache (log as source of truth), checkpoint + replay, atomic file replace, fuzzy checkpoint, batching (one fsync per file), first-writer-wins with orphans, end-to-end verification |
 | 3 | Structured logging, correlation ID (run_id), injected logger, stdout/stderr split, time accounting per stage (with idle), cheap-when-off logging |
 | 3 | Profiling behind flags (CPU, heap, block, mutex, trace, live pprof), profile paths logged with run_id, runtime health in progress logs |
@@ -321,11 +321,21 @@ changes a pattern.
 - **Where:** `store/lock_unix.go` (`flock`).
 - **Why:** one process per store; the kernel releases it if the process dies.
 
-### Point-in-time recovery
-- **Where:** `Log.recoverTail`: keep records up to the first bad one;
-  save and report anything valid after it; `Strict` refuses instead.
-- **Why:** unsynced records can reach disk out of order; anything after a gap
-  was never acked. Same default as RocksDB.
+### Skip and continue recovery
+- **Where:** `Log.recoverTail`: skip a bad range, keep every valid record.
+- **Why:** records are chunks named by their hash, so none depends on another.
+  A database log can't do this: its records only make sense in order, which is
+  why RocksDB stops at the first bad one (ADR 0024).
+
+### Durable watermark
+- **Where:** `segment.Options.Durable`, from the checkpoint's position.
+- **Why:** the same bad bytes can be an unfinished write or damage. Only
+  something written down earlier can tell which.
+
+### Self-healing through content addressing
+- **Where:** `store.Open` drops damaged chunks from the index.
+- **Why:** the next backup stores them again, and every older snapshot that
+  names the same hash is whole again.
 
 ### Optimistic concurrency (record a version, validate after use)
 - **Where:** `scan.State` recorded in `scan.Walk`; `hashing.Hasher.File`

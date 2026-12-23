@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"os"
+	"io"
 	"sync"
 )
 
@@ -113,7 +113,7 @@ func recordSize(h []byte, left int64) (n int, ok bool) {
 
 // nextValid returns how many bytes after the damaged record at off the next
 // valid one starts, or everything up to size if there is none.
-func nextValid(f *os.File, off, size int64) (int64, error) {
+func nextValid(f io.ReaderAt, off, size int64) (int64, error) {
 	left := size - off
 	valid := func(at int64) (bool, error) {
 		if size-at < headerSize {

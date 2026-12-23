@@ -305,9 +305,11 @@ func (s *Store) GC(ctx context.Context, mark Marker, opt GCOptions) (GCReport, e
 			return rep, err
 		}
 		copied := 0
+		var damage error
 		buf, err = s.log.CheckSegment(sg.ID, buf, func(loc segment.Location, fp segment.Fingerprint, data []byte, err error) error {
 			if err != nil {
-				return err
+				damage = err // fine if nothing points into it: checked below
+				return nil
 			}
 			if cur, ok := s.idx.Get(fp); !ok || cur != loc {
 				return nil // claimed, or a copy nobody uses
@@ -327,11 +329,20 @@ func (s *Store) GC(ctx context.Context, mark Marker, opt GCOptions) (GCReport, e
 		if err != nil {
 			return rep, fmt.Errorf("gc: segment %d, nothing deleted: %w", sg.ID, err)
 		}
+		if damage != nil && rep.MissingChunks > 0 {
+			// The missing chunks may be the damaged ones. Until a new backup has
+			// stored them again, these bytes are all that is left of them.
+			return rep, fmt.Errorf("gc: segment %d is damaged and snapshots miss %d chunks, nothing deleted: back up again, or forget those snapshots: %w",
+				sg.ID, rep.MissingChunks, damage)
+		}
 		inUse := -claimedIn[sg.ID]
 		if u := use[sg.ID]; u != nil {
 			inUse += u.entries
 		}
 		if copied != inUse {
+			if damage != nil {
+				return rep, fmt.Errorf("gc: segment %d, nothing deleted: %w", sg.ID, damage)
+			}
 			return rep, fmt.Errorf("gc: segment %d, nothing deleted: the index uses %d of its records, but %d were found", sg.ID, inUse, copied)
 		}
 	}

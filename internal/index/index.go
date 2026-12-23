@@ -207,6 +207,16 @@ func (ix *Index) Sweep(entries []Entry) (n int) {
 	return n
 }
 
+// Drop removes entries that still are where e says, whatever their flags, and
+// returns how many. For chunks whose record turned out to be unreadable.
+func (ix *Index) Drop(entries []Entry) (n int) {
+	ix.change(entries, func(e Entry, _ Flags) {
+		delete(ix.m, e.FP)
+		n++
+	})
+	return n
+}
+
 // Len is the number of entries.
 func (ix *Index) Len() int {
 	ix.mu.RLock()

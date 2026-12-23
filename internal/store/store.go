@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,10 +54,12 @@ type Options struct {
 // OpenReport says how the index was rebuilt.
 type OpenReport struct {
 	Log        segment.Recovery
-	Checkpoint string // "loaded", "none", or why it was ignored
-	FromCkpt   int    // entries read from the checkpoint
-	Replayed   int    // log records scanned after it
-	Entries    int    // index size when ready
+	Damaged    []segment.Damage // ranges of the log skipped while opening
+	Unindexed  int              // chunks forgotten because they lie in one
+	Checkpoint string           // "loaded", "none", or why it was ignored
+	FromCkpt   int              // entries read from the checkpoint
+	Replayed   int              // log records scanned after it
+	Entries    int              // index size when ready
 	Took       time.Duration
 }
 
@@ -133,12 +136,14 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	if err != nil {
 		return nil, rep, err
 	}
-	log, rec, err := segment.Open(filepath.Join(dir, logDir), segment.Options{MaxSegmentBytes: opt.MaxSegmentBytes})
+	// The checkpoint comes first: it says how far the log was once durable.
+	c, ckptErr := index.ReadCheckpoint(filepath.Join(dir, ckptName))
+	log, rec, err := segment.Open(filepath.Join(dir, logDir), segment.Options{MaxSegmentBytes: opt.MaxSegmentBytes, Durable: c.Covers})
 	if err != nil {
 		lock.Close()
 		return nil, rep, err
 	}
-	rep.Log = rec
+	rep.Log, rep.Damaged = rec, rec.Damaged
 	logger := opt.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -157,21 +162,22 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 	}
 	logger.Debug("segment log opened", "segments", rec.Segments, "tail_records", rec.TailRecords,
 		"truncated_bytes", rec.TruncatedBytes)
-	if rec.ValidAfterCut > 0 {
-		logger.Warn("log corruption: valid records after a bad one", "valid_after_cut", rec.ValidAfterCut,
-			"saved_to", rec.DroppedFile)
-	}
 
 	replay := func(from segment.Position) error {
-		return log.ScanFrom(from, func(loc segment.Location, fp segment.Fingerprint) error {
+		damaged, err := log.ScanFrom(from, func(loc segment.Location, fp segment.Fingerprint) error {
 			rep.Replayed++
 			s.idx.Add(fp, loc) // a duplicate here is an orphan from before: first copy wins
 			return nil
 		})
+		for _, d := range damaged { // recovery has seen those of the last segment
+			if !slices.ContainsFunc(rep.Damaged, func(x segment.Damage) bool { return x.Segment == d.Segment && x.Offset == d.Offset }) {
+				rep.Damaged = append(rep.Damaged, d)
+			}
+		}
+		return err
 	}
 
-	c, err := index.ReadCheckpoint(filepath.Join(dir, ckptName))
-	switch {
+	switch err := ckptErr; {
 	case err == nil:
 		s.idx = index.FromCheckpoint(c)
 		rep.Checkpoint, rep.FromCkpt = "loaded", len(c.Entries)
@@ -197,9 +203,25 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 			return fail(err)
 		}
 	}
+	if len(rec.Damaged) > 0 {
+		// The checkpoint may still list chunks in there. Forget them: a chunk
+		// that can't be read must not count as stored. The next backup that has
+		// it writes a good copy, and older snapshots can use that too.
+		var gone []index.Entry
+		s.idx.Each(func(e index.Entry, _ index.Flags) {
+			if slices.ContainsFunc(rec.Damaged, func(d segment.Damage) bool { return d.Has(e.Loc) }) {
+				gone = append(gone, e)
+			}
+		})
+		rep.Unindexed = s.idx.Drop(gone)
+	}
+	for _, d := range rep.Damaged {
+		logger.Warn("damage in the log, skipped", "segment", d.Segment, "offset", d.Offset, "bytes", d.Length,
+			"was_durable", d.WasDurable)
+	}
 	rep.Entries = s.idx.Len()
 	rep.Took = time.Since(start)
-	s.needCkpt = rep.Checkpoint != "loaded" || rep.Replayed > 0
+	s.needCkpt = rep.Checkpoint != "loaded" || rep.Replayed > 0 || len(rep.Damaged) > 0
 	logger.Info("index ready", "checkpoint", rep.Checkpoint, "from_checkpoint", rep.FromCkpt,
 		"replayed", rep.Replayed, "entries", rep.Entries, "took", rep.Took)
 	return s, rep, nil
@@ -433,6 +455,11 @@ func (s *Store) Checkpoint() (int, error) {
 		}
 	}
 	s.batchMu.Unlock()
+	// Recovery relies on everything before covers being on disk. It is already,
+	// unless an fsync failed; then this fails too.
+	if err := s.log.Sync(); err != nil {
+		return 0, err
+	}
 	// The entries come second: everything before covers is indexed by now.
 	n, err := s.writeCheckpoint(covers, s.idx.Entries(), t0)
 	if err == nil && open == 0 {
@@ -452,8 +479,9 @@ func (s *Store) writeCheckpoint(covers segment.Position, entries []index.Entry, 
 	return len(entries), nil
 }
 
-// Scan calls fn for every record in the log, in order.
-func (s *Store) Scan(fn func(segment.Location, segment.Fingerprint) error) error {
+// Scan calls fn for every valid record in the log, in order, and returns the
+// damaged ranges it skipped.
+func (s *Store) Scan(fn func(segment.Location, segment.Fingerprint) error) ([]segment.Damage, error) {
 	return s.log.Scan(fn)
 }
 

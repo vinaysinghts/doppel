@@ -12,6 +12,7 @@
 package segment
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -47,22 +48,39 @@ type Options struct {
 	// MaxSegmentBytes starts a new segment when the next record would make the
 	// active one bigger than this. 0 means DefaultMaxSegmentBytes.
 	MaxSegmentBytes int64
-	// Strict refuses to open when a bad record is followed by valid ones
-	// (corruption in the middle, not a torn tail). The default truncates at
-	// the first bad record, like RocksDB's point-in-time recovery, saves the
-	// cut bytes to a .dropped file and reports it.
+	// Durable says how far the log is known to be on disk: the position saved
+	// in the last checkpoint. A bad record before it was once complete, so it is
+	// damage. One after it may simply never have been finished. The zero
+	// Position means nothing is known.
+	Durable Position
+	// Strict refuses to open a log with damage in it.
 	Strict bool
+}
+
+// Damage is a range of bytes in which no valid record could be found. It is
+// skipped, never used and never deleted by recovery.
+type Damage struct {
+	Segment uint32
+	Offset  int64
+	Length  int64
+	// WasDurable is true if the range had been safely written: the disk, or
+	// something else, changed it later. If false it may be a write that a power
+	// cut stopped, which no finished backup depends on. Reading an older segment
+	// reports true, also for a range that an earlier recovery skipped there.
+	WasDurable bool
+}
+
+// Has reports whether loc's record starts inside d.
+func (d Damage) Has(loc Location) bool {
+	return loc.Segment == d.Segment && loc.Offset >= d.Offset && loc.Offset < d.Offset+d.Length
 }
 
 // Recovery reports what Open found.
 type Recovery struct {
-	Segments       int   // files found
-	TailRecords    int   // valid records in the active (last) segment
-	TruncatedBytes int64 // bytes cut from the end of the active segment
-	// ValidAfterCut counts records that still parsed after the cut point.
-	// Non-zero means corruption in the middle, not a crash: worth an alert.
-	ValidAfterCut int
-	DroppedFile   string // where the cut bytes were saved, if ValidAfterCut > 0
+	Segments       int      // files found
+	TailRecords    int      // valid records in the last segment
+	TruncatedBytes int64    // bytes of an unfinished write cut from its end
+	Damaged        []Damage // ranges skipped in the last segment
 }
 
 // Stats are counters since Open.
@@ -155,81 +173,81 @@ func Open(dir string, opt Options) (*Log, Recovery, error) {
 
 	// Only the last segment can have a torn tail: a segment is fsynced before
 	// the next one is created, so earlier ones were complete. Their records
-	// are still checked on every read.
+	// are still checked on every read, and by verify.
 	l.activeID = l.order[len(l.order)-1]
 	l.active = l.files[l.activeID]
-	if err := l.recoverTail(&rec); err != nil {
+	if err := l.recoverTail(&rec, opt.Durable); err != nil {
 		l.closeFiles()
 		return nil, rec, err
 	}
 	return l, rec, nil
 }
 
-// recoverTail scans the active segment, keeps every valid record up to the
-// first bad one, and truncates the rest.
-func (l *Log) recoverTail(rec *Recovery) error {
+// recoverTail finds every valid record of the last segment, and cuts off an
+// unfinished write at its end (ADR 0024).
+//
+// A bad record alone doesn't say which of two things happened:
+//   - valid records follow: skip the bad range and keep them;
+//   - nothing valid follows: an unfinished write, unless it lies before
+//     durable. Then it was complete once, and cutting it would hide damage.
+func (l *Log) recoverTail(rec *Recovery, durable Position) error {
 	path := filepath.Join(l.dir, segName(l.activeID))
 	b, err := os.ReadFile(path) // bounded by MaxSegmentBytes (plus one record)
 	if err != nil {
 		return err
 	}
-	off := 0
-	for off < len(b) {
-		_, _, n, err := decode(b[off:])
+	size := int64(len(b))
+	safe := int64(0) // bytes of this segment known to have been on disk
+	if durable.Segment == l.activeID {
+		safe = min(durable.Offset, size)
+	}
+	l.size = size
+	for off := int64(0); off < size; {
+		if _, _, n, err := decode(b[off:]); err == nil {
+			rec.TailRecords++
+			off += int64(n)
+			continue
+		}
+		skip, err := nextValid(bytes.NewReader(b), off, size)
 		if err != nil {
+			return err
+		}
+		if off+skip == size { // nothing valid follows
+			l.size = max(off, safe)
+			rec.TruncatedBytes = size - l.size
+			skip = l.size - off
+		}
+		if skip > 0 {
+			rec.Damaged = append(rec.Damaged, Damage{Segment: l.activeID, Offset: off, Length: skip, WasDurable: off < safe})
+		}
+		if rec.TruncatedBytes > 0 {
 			break
 		}
-		rec.TailRecords++
-		off += n
+		off += skip
 	}
-	l.size = int64(off)
-	if off == len(b) {
-		return nil // clean end
+	if l.strict && len(rec.Damaged) > 0 {
+		return fmt.Errorf("%w: %s has %d damaged ranges, the first at offset %d", ErrCorrupt, segName(l.activeID),
+			len(rec.Damaged), rec.Damaged[0].Offset)
 	}
-
-	// Torn tail or mid-log corruption? Look for valid records after the cut.
-	tail := b[off:]
-	for i := 1; i+headerSize <= len(tail); i++ {
-		if _, _, n, err := decode(tail[i:]); err == nil {
-			rec.ValidAfterCut++
-			i += n - 1
-		}
-	}
-	if rec.ValidAfterCut > 0 {
-		if l.strict {
-			return fmt.Errorf("%w: %s offset %d: bad record followed by %d valid ones",
-				ErrCorrupt, segName(l.activeID), off, rec.ValidAfterCut)
-		}
-		// Never destroy data you can't explain: keep a copy for forensics.
-		rec.DroppedFile = fmt.Sprintf("%s.dropped-%d", path, off)
-		if err := writeFileSync(rec.DroppedFile, tail); err != nil {
+	if rec.TruncatedBytes > 0 {
+		if err := l.active.Truncate(l.size); err != nil {
 			return err
 		}
 	}
-	if err := l.active.Truncate(int64(off)); err != nil {
-		return err
+	// If doppel was killed, its last writes may be only in the page cache. They
+	// read back fine, so the index will use them, but a power cut could still
+	// take them away. Data before pointer: make them durable first.
+	if size > safe {
+		if err := l.syncFile(l.active); err != nil {
+			return err
+		}
 	}
-	if err := l.syncFile(l.active); err != nil {
-		return err
+	if len(rec.Damaged) > 0 {
+		// Leave the damaged file alone from now on. It is reported once, and not
+		// taken for new damage at the next Open.
+		return l.startSegment(l.activeID + 1)
 	}
-	rec.TruncatedBytes = int64(len(tail))
 	return nil
-}
-
-func writeFileSync(path string, b []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
 }
 
 // startSegment creates segment id and makes its name durable. Called with mu
@@ -415,10 +433,11 @@ func (l *Log) Read(loc Location) (Fingerprint, []byte, error) {
 	return fp, data, nil
 }
 
-// Scan calls fn for every record in log order, verifying each checksum. It is
-// how the index is rebuilt from the data. It sees records appended before the
+// Scan calls fn for every valid record in log order. It is how the index is
+// rebuilt from the data. Damaged ranges are skipped and returned: one bad byte
+// must not cost the records around it. It sees records appended before the
 // call; ones appended during it may or may not be included.
-func (l *Log) Scan(fn func(Location, Fingerprint) error) error {
+func (l *Log) Scan(fn func(Location, Fingerprint) error) ([]Damage, error) {
 	return l.ScanFrom(Position{}, fn)
 }
 
@@ -444,11 +463,11 @@ func (l *Log) End() Position {
 // ScanFrom is Scan starting at from, which must be a record boundary such as
 // one returned by End. Replaying only the tail after a checkpoint is what
 // makes reopening a large store fast.
-func (l *Log) ScanFrom(from Position, fn func(Location, Fingerprint) error) error {
+func (l *Log) ScanFrom(from Position, fn func(Location, Fingerprint) error) ([]Damage, error) {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
-		return ErrClosed
+		return nil, ErrClosed
 	}
 	var ids []uint32
 	var files []*os.File
@@ -464,15 +483,16 @@ func (l *Log) ScanFrom(from Position, fn func(Location, Fingerprint) error) erro
 	activeSize := l.size
 	l.mu.Unlock()
 	if !found {
-		return fmt.Errorf("%w: segment %d", ErrBadPosition, from.Segment)
+		return nil, fmt.Errorf("%w: segment %d", ErrBadPosition, from.Segment)
 	}
 
+	var damaged []Damage
 	for i, id := range ids {
 		size := activeSize
 		if i < len(ids)-1 {
 			st, err := files[i].Stat()
 			if err != nil {
-				return err
+				return nil, err
 			}
 			size = st.Size()
 		}
@@ -481,24 +501,31 @@ func (l *Log) ScanFrom(from Position, fn func(Location, Fingerprint) error) erro
 			start = from.Offset
 		}
 		if start < 0 || start > size {
-			return fmt.Errorf("%w: %s offset %d, segment has %d bytes", ErrBadPosition, segName(id), start, size)
+			return nil, fmt.Errorf("%w: %s offset %d, segment has %d bytes", ErrBadPosition, segName(id), start, size)
 		}
 		b := make([]byte, size-start)
 		if _, err := files[i].ReadAt(b, start); err != nil {
-			return err
+			return nil, err
 		}
 		for off := 0; off < len(b); {
 			fp, data, n, err := decode(b[off:])
 			if err != nil {
-				return fmt.Errorf("%w: %s offset %d", ErrCorrupt, segName(id), start+int64(off))
+				skip, err := nextValid(bytes.NewReader(b), int64(off), int64(len(b)))
+				if err != nil {
+					return nil, err
+				}
+				// Everything in the log by now is durable: see recoverTail and rotate.
+				damaged = append(damaged, Damage{Segment: id, Offset: start + int64(off), Length: skip, WasDurable: true})
+				off += int(skip)
+				continue
 			}
 			if err := fn(Location{Segment: id, Offset: start + int64(off), Length: uint32(len(data))}, fp); err != nil {
-				return err
+				return nil, err
 			}
 			off += n
 		}
 	}
-	return nil
+	return damaged, nil
 }
 
 // Seal starts a new active segment if the current one holds any records, so

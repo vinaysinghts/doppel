@@ -57,6 +57,9 @@ Appends continue while the leader waits on the disk. No timer, no batching
 goroutine: under low load each Put gets its own fsync with no added wait.
 
 ### 5. Recovery
+*Replaced by [ADR 0024](0024-recovery-skips-damage.md): chunks don't depend on
+their order, so valid records after damage are now kept.*
+
 Only the last segment can have a torn tail (each segment is fsynced before the
 next exists). Open scans it, keeps valid records up to the first bad one, and
 truncates the rest.

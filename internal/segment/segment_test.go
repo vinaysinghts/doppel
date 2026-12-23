@@ -44,8 +44,8 @@ func mustOpen(t *testing.T, dir string, opt Options) (*Log, Recovery) {
 func scanAll(t *testing.T, l *Log) []Location {
 	t.Helper()
 	var locs []Location
-	if err := l.Scan(func(loc Location, _ Fingerprint) error { locs = append(locs, loc); return nil }); err != nil {
-		t.Fatalf("Scan: %v", err)
+	if bad, err := l.Scan(func(loc Location, _ Fingerprint) error { locs = append(locs, loc); return nil }); err != nil || len(bad) > 0 {
+		t.Fatalf("Scan: %v, damage %+v", err, bad)
 	}
 	return locs
 }
@@ -204,7 +204,7 @@ func TestTornTailEveryCut(t *testing.T) {
 		if err != nil {
 			t.Fatalf("cut %d: Open: %v", cut, err)
 		}
-		if rec.TailRecords != 4 || rec.TruncatedBytes != cut-last || rec.ValidAfterCut != 0 {
+		if rec.TailRecords != 4 || rec.TruncatedBytes != cut-last || len(rec.Damaged) != 0 {
 			t.Fatalf("cut %d: recovery %+v", cut, rec)
 		}
 		loc, err := l.Put(fpOf(payload(4)), payload(4))
@@ -239,36 +239,6 @@ func TestGarbageTailIsTruncated(t *testing.T) {
 	}
 }
 
-// A bad record with valid ones after it is not a crash; it's corruption.
-// Default: keep what's before it, save what's after, report it.
-// Strict: refuse to open.
-func TestMidLogCorruption(t *testing.T) {
-	src := t.TempDir()
-	path, offs := writeRecords(t, src, 5)
-	full, _ := os.ReadFile(path)
-	bad := append([]byte(nil), full...)
-	bad[offs[2]+headerSize] ^= 0xff // damage the data of record 2
-
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, segName(1)), bad, 0o644)
-	if _, _, err := Open(dir, Options{Strict: true}); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("Strict Open = %v, want ErrCorrupt", err)
-	}
-	if st, _ := os.Stat(filepath.Join(dir, segName(1))); st.Size() != int64(len(bad)) {
-		t.Fatal("Strict mode changed the file")
-	}
-
-	l, rec := mustOpen(t, dir, Options{})
-	defer l.Close()
-	if rec.TailRecords != 2 || rec.ValidAfterCut != 2 {
-		t.Fatalf("recovery %+v, want 2 kept and 2 valid after the cut", rec)
-	}
-	saved, err := os.ReadFile(rec.DroppedFile)
-	if err != nil || !bytes.Equal(saved, bad[offs[2]:]) {
-		t.Fatalf("dropped bytes not saved intact: %v", err)
-	}
-}
-
 func TestReadDetectsCorruption(t *testing.T) {
 	dir := t.TempDir()
 	l, _ := mustOpen(t, dir, Options{})
@@ -280,8 +250,8 @@ func TestReadDetectsCorruption(t *testing.T) {
 	if _, _, err := l.Read(loc); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("Read of damaged record = %v, want ErrCorrupt", err)
 	}
-	if err := l.Scan(func(Location, Fingerprint) error { return nil }); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("Scan over damaged record = %v, want ErrCorrupt", err)
+	if bad, err := l.Scan(func(Location, Fingerprint) error { return nil }); err != nil || len(bad) != 1 || !bad[0].Has(loc) {
+		t.Fatalf("Scan over damaged record = %+v, %v, want it reported and skipped", bad, err)
 	}
 }
 
@@ -456,17 +426,17 @@ func TestScanFromReplaysOnlyTheTail(t *testing.T) {
 		want = append(want, loc)
 	}
 	var got []Location
-	if err := l.ScanFrom(mid, func(loc Location, _ Fingerprint) error { got = append(got, loc); return nil }); err != nil {
+	if _, err := l.ScanFrom(mid, func(loc Location, _ Fingerprint) error { got = append(got, loc); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != len(want) || got[0] != want[0] || got[len(got)-1] != want[len(want)-1] {
 		t.Fatalf("ScanFrom returned %d records, want the %d after the mark", len(got), len(want))
 	}
-	if err := l.ScanFrom(l.End(), func(Location, Fingerprint) error { t.Fatal("record past the end"); return nil }); err != nil {
+	if _, err := l.ScanFrom(l.End(), func(Location, Fingerprint) error { t.Fatal("record past the end"); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []Position{{Segment: 999}, {Segment: mid.Segment, Offset: 1 << 40}} {
-		if err := l.ScanFrom(bad, func(Location, Fingerprint) error { return nil }); !errors.Is(err, ErrBadPosition) {
+		if _, err := l.ScanFrom(bad, func(Location, Fingerprint) error { return nil }); !errors.Is(err, ErrBadPosition) {
 			t.Fatalf("ScanFrom(%+v) = %v, want ErrBadPosition", bad, err)
 		}
 	}

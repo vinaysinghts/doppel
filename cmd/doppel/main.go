@@ -202,12 +202,22 @@ func openStore(ctx context.Context, dir string, mode shared.Mode, logger *slog.L
 func printOpened(stdout io.Writer, dir string, rep store.OpenReport) {
 	fmt.Fprintf(stdout, "opened %s in %s: checkpoint %s, %d entries from it, %d log records replayed\n",
 		dir, rep.Took.Round(time.Millisecond), rep.Checkpoint, rep.FromCkpt, rep.Replayed)
-	if r := rep.Log; r.TruncatedBytes > 0 {
-		fmt.Fprintf(stdout, "log recovery: cut %d bytes from the last segment", r.TruncatedBytes)
-		if r.ValidAfterCut > 0 {
-			fmt.Fprintf(stdout, " (WARNING: %d valid records after the cut, saved to %s)", r.ValidAfterCut, r.DroppedFile)
+	if n := rep.Log.TruncatedBytes; n > 0 {
+		fmt.Fprintf(stdout, "log recovery: cut an unfinished write of %d bytes from the end\n", n)
+	}
+	for i, d := range rep.Damaged {
+		if i == maxShown {
+			fmt.Fprintf(stdout, "... and %d more damaged ranges\n", len(rep.Damaged)-maxShown)
+			break
 		}
-		fmt.Fprintln(stdout)
+		why := "an unfinished write"
+		if d.WasDurable {
+			why = "damaged after it was written; check the disk"
+		}
+		fmt.Fprintf(stdout, "WARNING: skipped %d bytes in segment %d at byte %d (%s). Records after it are kept\n", d.Length, d.Segment, d.Offset, why)
+	}
+	if rep.Unindexed > 0 {
+		fmt.Fprintf(stdout, "%d chunks were in there. Back up again to store good copies, then run verify\n", rep.Unindexed)
 	}
 }
 
@@ -279,12 +289,13 @@ func stats(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var records int
 	var data int64
 	segs := map[uint32]bool{}
-	if err := s.Scan(func(loc segment.Location, _ segment.Fingerprint) error {
+	damaged, err := s.Scan(func(loc segment.Location, _ segment.Fingerprint) error {
 		records++
 		data += int64(loc.Length)
 		segs[loc.Segment] = true
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
 	}
@@ -292,5 +303,8 @@ func stats(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "log: %d records in %d segments, %s of chunk data\n", records, len(segs), units.Bytes(data))
 	fmt.Fprintf(stdout, "index: %d live chunks, %d orphan records (duplicates kept only in the log)\n",
 		st.Entries, records-st.Entries)
+	if len(damaged) > 0 {
+		fmt.Fprintf(stdout, "damage: %d ranges can't be read; run verify\n", len(damaged))
+	}
 	return 0
 }

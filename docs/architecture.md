@@ -355,10 +355,12 @@ flowchart TD
     last --> ok{"all valid?"}
     ok -- yes --> ready["ready"]
     ok -- no --> after{"valid records<br/>after the bad one?"}
-    after -- "no: torn tail" --> cut["truncate, fsync"] --> ready
-    after -- "yes: corruption" --> strict{"Strict?"}
-    strict -- yes --> refuse["ErrCorrupt, file untouched"]
-    strict -- no --> save["save tail to .dropped-OFFSET,<br/>report ValidAfterCut"] --> cut
+    after -- yes --> skip["skip the bad range,<br/>keep the rest"]
+    after -- no --> mark{"before the checkpoint's<br/>position?"}
+    mark -- "no: unfinished write" --> cut["cut it off"] --> sync
+    mark -- "yes: damage" --> skip
+    skip --> next["fsync, start a new segment,<br/>drop those chunks from the index"] --> ready
+    sync["fsync"] --> ready
 ```
 
 | Event | What protects us |
@@ -366,7 +368,7 @@ flowchart TD
 | Power cut mid-record | CRC fails → truncated on Open; the record was never acked |
 | New segment file lost | directory fsynced at creation |
 | fsync fails (EIO) | log poisoned until reopen (fsyncgate) |
-| Bit rot in an old record | CRC check on every Read and Scan → ErrCorrupt |
+| Bit rot in a record | CRC check on every Read → ErrCorrupt; recovery and rebuild skip it and keep the others (ADR 0024) |
 | Crash between data and index | orphan chunk, later GC; never a dangling pointer |
 
 ---
@@ -391,7 +393,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    open["store.Open"] --> logrec["segment.Open<br/>(torn tail cut)"]
+    open["store.Open"] --> logrec["segment.Open<br/>(unfinished write cut, damage skipped)"]
     logrec --> ck{"index.ckpt<br/>valid?"}
     ck -- yes --> load["load entries"] --> tail["ScanFrom(covers):<br/>replay only newer records"]
     ck -- "missing or damaged" --> full["Scan from the start"]
@@ -432,6 +434,21 @@ flowchart LR
 ```
 
 ---
+
+### From a file name to bytes on disk
+
+Three lookups, each by hash, none by file name after the first:
+
+```mermaid
+flowchart LR
+  name["photos/a.jpg"] --> snap["snapshots/ID.json<br/>hashes of the manifest's chunks"]
+  snap --> man["manifest entry<br/>a.jpg: hash 1, hash 2, hash 3"]
+  man --> idx["index, in memory<br/>hash 2 → segment 7, offset 48,120, length 16,310"]
+  idx --> read["ReadAt(seg-00000007.log, 48,120)<br/>44 + 16,310 bytes"]
+  read --> check["check CRC and SHA-256"] --> out["append to a.jpg"]
+```
+
+Step by step with code: [code-map.md, section 3f](code-map.md).
 
 ## 13. Garbage collection
 

@@ -64,6 +64,5 @@ backup stored 312.6 KiB, because one new byte costs a whole chunk.
 - Logs hold folder names. They stay on the machine, readable by the user only.
 - The segment map counts chunks in the index. Chunks of forgotten snapshots are
   in it until space is reclaimed.
-- One damaged byte in the *newest* segment makes recovery cut everything after
-  it, even when valid records follow. They are saved in a `.dropped` file, but
-  not used. Telling a torn tail from damage in the middle is the next step.
+- Testing this found that one damaged byte could cut off good records: fixed in
+  [ADR 0024](0024-recovery-skips-damage.md).
