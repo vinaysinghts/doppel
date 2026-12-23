@@ -5,9 +5,10 @@
 //	doppel snapshots -store DIR
 //	doppel forget    -store DIR (-snapshot ID | -keep-last N)
 //	doppel gc        -store DIR [-min-garbage 0.2] [-dry-run]
-//	doppel serve     [-addr 127.0.0.1:7420] [-store DIR]   web UI, API and /metrics
+//	doppel serve     [-addr 127.0.0.1:7420] [-practice]   web UI for all stores, API and /metrics
 //	doppel push      [-server URL] -store ID|DIR PATH   back up through a server's API
-//	doppel testdata  -to DIR [-size 500MiB] [-copies 20] [-edited 20] | -to DIR -change 5
+//	doppel testdata  -to DIR [-size 500MiB] [-copies 20] [-edited 20] | -to DIR -change 5 | -to DIR -add 50MiB
+//	doppel damage    -store DIR   break one byte of a store that holds only test data
 //	doppel logs      [-since 24h] [-run ID|last-failed] [-errors] [-bundle FILE.zip]
 //	doppel stats     -store DIR
 //	doppel verify    -store DIR
@@ -52,7 +53,7 @@ func main() {
 
 func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|forget|gc|stats|verify|push|logs|testdata|serve -store DIR [flags]")
+		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|forget|gc|stats|verify|push|logs|testdata|damage|serve -store DIR [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -72,6 +73,8 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return gc(ctx, args[1:], stdout, stderr)
 	case "testdata":
 		return testdata(args[1:], stdout, stderr)
+	case "damage":
+		return damage(ctx, args[1:], stdout, stderr)
 	case "logs":
 		return logs(args[1:], stdout, stderr)
 	case "push":

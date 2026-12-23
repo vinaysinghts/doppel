@@ -20,6 +20,8 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/vinaysinghts/doppel/internal/faults"
 )
 
 // DefaultMaxSegmentBytes is when a new segment is started.
@@ -135,11 +137,16 @@ func Open(dir string, opt Options) (*Log, Recovery, error) {
 		return nil, rec, err
 	}
 	l := &Log{
-		dir:      dir,
-		max:      opt.MaxSegmentBytes,
-		strict:   opt.Strict,
-		files:    map[uint32]*os.File{},
-		syncFile: (*os.File).Sync,
+		dir:    dir,
+		max:    opt.MaxSegmentBytes,
+		strict: opt.Strict,
+		files:  map[uint32]*os.File{},
+		syncFile: func(f *os.File) error {
+			if err := faults.Hit(faults.LogSync, dir); err != nil {
+				return err
+			}
+			return f.Sync()
+		},
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -310,7 +317,13 @@ func (l *Log) append(fp Fingerprint, data []byte) (Location, int64, error) {
 	l.buf = encode(l.buf[:0], &fp, data)
 	// One write call per record, at an explicit offset: no shared file
 	// position to get out of step with l.size.
-	if _, err := l.active.WriteAt(l.buf, l.size); err != nil {
+	err := faults.Hit(faults.LogWrite, l.dir)
+	if err == nil {
+		_, err = l.active.WriteAt(l.buf, l.size)
+	} else if err == faults.ErrTorn {
+		l.active.WriteAt(l.buf[:len(l.buf)/2], l.size)
+	}
+	if err != nil {
 		// A partial write leaves bytes we can't account for; recovery on the
 		// next Open will cut them off. Until then, refuse more work.
 		l.failed = fmt.Errorf("segment: write failed, log must be reopened: %w", err)
@@ -422,9 +435,16 @@ func (l *Log) Read(loc Location) (Fingerprint, []byte, error) {
 	if !ok || loc.Length > MaxRecord || loc.Offset < 0 {
 		return Fingerprint{}, nil, fmt.Errorf("segment: no record at %+v", loc)
 	}
+	fault := faults.Hit(faults.LogRead, l.dir)
+	if fault != nil && fault != faults.ErrFlip {
+		return Fingerprint{}, nil, fmt.Errorf("segment: read %+v: %w", loc, fault)
+	}
 	b := make([]byte, headerSize+int(loc.Length))
 	if _, err := f.ReadAt(b, loc.Offset); err != nil {
 		return Fingerprint{}, nil, fmt.Errorf("segment: read %+v: %w", loc, err)
+	}
+	if fault == faults.ErrFlip {
+		b[len(b)/2] ^= 1
 	}
 	fp, data, _, err := decode(b)
 	if err != nil {
@@ -644,6 +664,14 @@ func (l *Log) Remove(id uint32) error {
 		}
 	}
 	return syncDir(l.dir)
+}
+
+// Failed returns the write or fsync error after which the log refuses new
+// records, or nil. Only opening it again helps.
+func (l *Log) Failed() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.failed
 }
 
 // Stats returns counters since Open.

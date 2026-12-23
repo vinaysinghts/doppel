@@ -666,6 +666,22 @@ changes a pattern.
 - **Where:** `.doppel-testdata.json`.
 - **Why:** a tool that overwrites files must know that they are its own.
 
+## Fault injection patterns
+
+### Failpoint
+- **Where:** `internal/faults`, called from the log, the index and snapshots.
+- **Why:** the shipped code itself can be made to fail at an exact moment.
+
+### Fail-safe default and server-side guard
+- **Where:** `-practice`, and `practice.Store` checked for every request.
+- **Why:** hiding a button protects nobody. A fault fires once unless asked
+  otherwise, so a forgotten one can't break a store for good.
+
+### Blast radius
+- **Where:** `faults.Rule.Scope`.
+- **Why:** real and practice stores share one server. A rule names the folders
+  it may touch.
+
 ## Process patterns
 
 ### Architecture decision records (ADRs)

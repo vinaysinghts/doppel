@@ -69,18 +69,7 @@ func (h *Handle) Release() error {
 // that come in quick succession: opening a big store takes a second and closing
 // it writes the whole index.
 func (s *Stores) Borrow(ctx context.Context, dir string, mode Mode, linger time.Duration) (*Handle, error) {
-	s.mu.Lock()
-	e := s.entries[dir]
-	if e == nil {
-		e = &entry{}
-		s.entries[dir] = e
-	}
-	e.users++ // from here on nobody closes it under us
-	if e.timer != nil {
-		e.timer.Stop()
-		e.timer = nil
-	}
-	s.mu.Unlock()
+	e := s.enter(dir)
 
 	if err := e.lock.lock(ctx, mode); err != nil {
 		s.leave(e, 0)
@@ -88,6 +77,17 @@ func (s *Stores) Borrow(ctx context.Context, dir string, mode Mode, linger time.
 	}
 	h := &Handle{}
 	e.openMu.Lock()
+	if e.st != nil && e.st.Failed() != nil {
+		// A write failed. The store must be opened again before it takes more,
+		// which can happen as soon as nobody else uses it.
+		s.mu.Lock()
+		alone := e.users == 1
+		s.mu.Unlock()
+		if alone {
+			e.st.Close()
+			e.st = nil
+		}
+	}
 	if e.st == nil {
 		st, rep, err := s.open(dir)
 		if err != nil {
@@ -110,6 +110,45 @@ func (s *Stores) Borrow(ctx context.Context, dir string, mode Mode, linger time.
 		return s.leave(e, linger)
 	}
 	return h, nil
+}
+
+func (s *Stores) enter(dir string) *entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[dir]
+	if e == nil {
+		e = &entry{}
+		s.entries[dir] = e
+	}
+	e.users++ // from here on nobody closes it under us
+	if e.timer != nil {
+		e.timer.Stop()
+		e.timer = nil
+	}
+	return e
+}
+
+// WhileClosed waits until nobody uses the store in dir, closes it if it was
+// still open, and runs fn. Nobody can open it here before fn returns.
+func (s *Stores) WhileClosed(ctx context.Context, dir string, fn func() error) error {
+	e := s.enter(dir)
+	if err := e.lock.lock(ctx, Alone); err != nil {
+		s.leave(e, 0)
+		return err
+	}
+	e.openMu.Lock()
+	var err error
+	if e.st != nil {
+		err = e.st.Close()
+		e.st = nil
+	}
+	if err == nil {
+		err = fn()
+	}
+	e.openMu.Unlock()
+	e.lock.unlock(Alone)
+	s.leave(e, 0)
+	return err
 }
 
 // leave drops one user and closes the store if it was the last.

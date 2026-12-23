@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/chunk"
+	"github.com/vinaysinghts/doppel/internal/faults"
 	"github.com/vinaysinghts/doppel/internal/manifest"
 	"github.com/vinaysinghts/doppel/internal/segment"
 	"github.com/vinaysinghts/doppel/internal/store"
@@ -133,6 +134,9 @@ func Save(storeDir string, s Snapshot) error {
 		return err
 	}
 	path := filepath.Join(dir, s.ID+".json")
+	if err := faults.Hit(faults.SnapshotSave, path); err != nil {
+		return err
+	}
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {

@@ -20,6 +20,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/vinaysinghts/doppel/internal/faults"
 	"github.com/vinaysinghts/doppel/internal/segment"
 )
 
@@ -274,6 +275,9 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 //  3. rename it over path (atomic on POSIX filesystems);
 //  4. fsync the directory, so the rename itself survives a crash.
 func WriteCheckpoint(path string, c Checkpoint) error {
+	if err := faults.Hit(faults.Checkpoint, path); err != nil {
+		return err
+	}
 	sort.Slice(c.Entries, func(i, j int) bool {
 		return bytes.Compare(c.Entries[i].FP[:], c.Entries[j].FP[:]) < 0
 	})

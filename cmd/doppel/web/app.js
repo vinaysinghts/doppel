@@ -81,16 +81,18 @@ function title(r) {
     case "gc": return s.dry_run ? (run ? "Measuring garbage in " : "Measured garbage in ") + st : (run ? "Reclaiming space in " : "Reclaimed space in ") + st;
     case "verify": return (run ? "Verifying " : "Verified ") + st;
     case "forget": return (run ? "Forgetting" : "Forgot") + " a snapshot of " + src;
+    case "testdata": return (s.change ? (run ? "Changing files in " : "Changed files in ") : s.add ? (run ? "Adding data to " : "Added data to ") : run ? "Making test data in " : "Made test data in ") + src;
+    case "damage": return (run ? "Damaging" : "Damaged") + " one byte of " + st;
   }
   return s.kind;
 }
 function heading(r) { // a job that didn't finish must not read as if it had
-  const verb = { ingest: "Backup of ", restore: "Restore of ", gc: "Garbage collection in ", verify: "Verification of ", forget: "Forgetting a snapshot of " }[r.spec.kind];
+  const verb = { ingest: "Backup of ", restore: "Restore of ", gc: "Garbage collection in ", verify: "Verification of ", forget: "Forgetting a snapshot of ", testdata: "Test data in ", damage: "Damaging " }[r.spec.kind];
   return active(r) || r.status === "done" ? title(r) : verb + (r.spec.source ? tidy(r.spec.source) : base(r.spec.store));
 }
 function outcome(r) {
   const x = r.result || {};
-  if (r.status === "queued") return "Waiting for other jobs on " + base(r.spec.store);
+  if (r.status === "queued") return "Waiting for other jobs" + (r.spec.store ? " on " + base(r.spec.store) : "");
   if (r.status === "running") return phase(r);
   if (r.status === "canceled") return "Stopped";
   if (r.status !== "done") return (r.error || "Failed").replace(" (use -overwrite)", ""); // the form has a checkbox for that
@@ -101,6 +103,8 @@ function outcome(r) {
       const free = (x.freed_bytes || 0) - (x.copied_bytes || 0);
       return r.spec.dry_run ? bytes(x.garbage_bytes) + " garbage, " + bytes(free) + " worth reclaiming" : bytes(free) + " freed";
     }
+    case "testdata": return r.spec.change ? `${plural((x.appended || 0) + (x.inserted || 0), "file")} edited, ${bytes(x.unique_bytes)} new` : `${plural(x.files || x.added, "file")}, ${bytes(x.bytes)}`;
+    case "damage": return `Segment ${x.segment}, in a chunk of ${tidy(x.path || "")}`;
     case "verify": return "Every chunk intact, " + plural(x.snapshots, "snapshot") + " restorable";
   }
   return "Done";
@@ -108,6 +112,8 @@ function outcome(r) {
 function phase(r) {
   if (r.spec.kind === "gc") return { "gc waiting": "Waiting for jobs that started earlier", "gc compacting": "Moving chunks that are in use", "checkpoint written": "Deleting old segments" }[r.phase] || "Looking for unused chunks";
   if (r.spec.kind === "verify") return "Checking every chunk";
+  if (r.spec.kind === "testdata") return "Writing files";
+  if (r.spec.kind === "damage") return "Choosing a chunk";
   if (r.spec.kind === "restore") return r.phase === "restore started" ? "Writing files" : "Reading the snapshot";
   return { "ingest started": "Opening the store", "index ready": "Scanning folders", "previous snapshot loaded": "Scanning folders",
     "walk done": "Reading changed files", "files read": "Writing the snapshot", "snapshot saved": "Saving the index",
@@ -125,7 +131,9 @@ const runTime = (r) => (r.started ? (new Date(r.finished || Date.now()) - new Da
 
 function render() {
   const key = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
+  $("practice-open").hidden = !S.practice;
   renderHeadline(); renderDock(); renderBackups(); renderStores(); renderActivity();
+  if ($("practice").open) renderPractice();
   if (key && !document.querySelector("dialog[open]")) {
     const el = document.querySelector(`[data-key="${CSS.escape(key)}"]`);
     if (el) el.focus({ preventScroll: true });
@@ -209,7 +217,7 @@ function renderDock() {
   d.run = r;
   const set = (el, t) => { if (el.textContent !== t) el.textContent = t; };
   const show = (el, on) => { el.style.visibility = on ? "" : "hidden"; }; // keeps its space
-  show(d.details, !!r); show(d.stop, r && active(r) && r.spec.kind !== "forget");
+  show(d.details, !!r); show(d.stop, r && active(r) && !["forget", "testdata", "damage"].includes(r.spec.kind));
   if (!r) { set(d.name, "No jobs yet"); set(d.step, "Backups, restores and checks show their progress here."); show(d.more, false); show(d.track, false); return; }
   if (d.status !== r.id + r.status) { d.status = r.id + r.status; d.icon.replaceChildren(mark(r.status)); }
   set(d.name, heading(r));
@@ -236,7 +244,7 @@ function renderBackups() {
   dropStreams();
 }
 function route(p) {
-  const id = p.source + "\n" + p.store, all = p.snapshots, mine = S.runs.filter((r) => active(r) && (r.spec.kind === "ingest" || r.spec.kind === "restore") && r.spec.source === p.source && r.spec.store === p.store);
+  const id = p.source + "\n" + p.store, all = p.snapshots, mine = S.runs.filter((r) => active(r) && (((r.spec.kind === "ingest" || r.spec.kind === "restore") && r.spec.store === p.store) || r.spec.kind === "testdata") && r.spec.source === p.source);
   const live = mine.find((r) => r.status === "running") || mine[mine.length - 1], busy = mine.some((r) => r.spec.kind === "ingest");
   const shown = wide.has(id) ? all : all.slice(-8), picked = all.find((s) => openSnap === p.store + s.id);
   const dots = shown.map((s) => {
@@ -246,7 +254,7 @@ function route(p) {
       onclick: () => { openSnap = openSnap === key ? null : key; render(); } }, h("i"));
   });
   const wire = h("div", { class: "wire", style: wide.has(id) ? "flex-wrap:wrap" : null },
-    live && live.status === "running" && streamFor("wire", live),
+    live && live.status === "running" && live.spec.kind !== "testdata" && streamFor("wire", live),
     all.length > shown.length && h("button", { class: "more", onclick: () => { wide.add(id); render(); } }, plural(all.length - shown.length, "earlier one", "earlier")),
     all.length ? dots : h("span", { class: "none" }, "No snapshot yet"));
   const newest = all[all.length - 1];
@@ -258,6 +266,7 @@ function route(p) {
       h("div", { class: "actions" },
         h("button", { "data-key": "bk" + id, disabled: busy, onclick: () => attempt(submit({ kind: "ingest", store: p.store, source: p.source })) }, busy ? "Backing up" : "Back up now"),
         h("button", { "data-key": "rs" + id, disabled: !all.length, onclick: () => restoreDialog(p, newest) }, "Restore"))),
+    S.practice && p.practice && h("p", { class: "tools" }, h("button", { class: "link", "data-key": "ch" + id, onclick: () => changeDialog(p) }, "Add or change test data")),
     picked && snapPanel(p, picked, all[all.indexOf(picked) - 1]));
 }
 function snapPanel(p, s, before) {
@@ -281,7 +290,7 @@ function renderStores() {
     const busy = S.runs.find((r) => r.status === "running" && r.spec.store === s.path);
     const garbage = gc && Math.max(0, gc.result.garbage_bytes - (gc.spec.dry_run ? 0 : (gc.result.freed_bytes || 0) - (gc.result.copied_bytes || 0)));
     const w = (n) => `width:${(100 * n) / top}%`;
-    const own = busy && (busy.spec.kind === "gc" || busy.spec.kind === "verify"), v = (x) => (s.error ? "\u2013" : x);
+    const own = busy && ["gc", "verify", "damage"].includes(busy.spec.kind), v = (x) => (s.error ? "\u2013" : x);
     return h("article", { class: "store" },
       h("div", { class: "end", title: s.path }, h("b", {}, base(s.path)), h("span", {}, parent(s.path)),
         busy ? h("span", { "data-pace": own ? busy.id : null }, own ? pace(busy) : "In use by a " + (busy.spec.kind === "ingest" ? "backup" : busy.spec.kind)) : h("span", {}, s.error ? "Not created yet, or not reachable" : "Ready")),
@@ -303,7 +312,7 @@ function renderStores() {
 const kinds = { all: "All", ingest: "Backups", restore: "Restores", gc: "Space", verify: "Checks", problems: "Problems" };
 function renderActivity() {
   $("filters").replaceChildren(...Object.entries(kinds).map(([k, v]) => h("button", { "aria-pressed": String(filter === k), "data-key": "f" + k, onclick: () => { filter = k; showAll = false; render(); } }, v)));
-  const match = (r) => filter === "all" || (filter === "problems" ? r.status === "failed" || r.status === "interrupted" : filter === "gc" ? r.spec.kind === "gc" || r.spec.kind === "forget" : r.spec.kind === filter);
+  const match = (r) => filter === "all" || (filter === "problems" ? r.status === "failed" || r.status === "interrupted" : filter === "gc" ? r.spec.kind === "gc" || r.spec.kind === "forget" : filter === "verify" ? r.spec.kind === "verify" || r.spec.kind === "damage" : r.spec.kind === filter);
   const rows = S.runs.filter(match), shown = showAll ? rows : rows.slice(0, 12);
   $("activity").replaceChildren(...(rows.length ? shown.map((r) => h("button", { class: "run", "data-key": "r" + r.id, onclick: () => openDrawer(r.id) },
     mark(r.status), h("span", {}, heading(r)), h("span", { class: "sum " + (r.status === "failed" ? "bad" : "soft") }, outcome(r)),
@@ -350,6 +359,36 @@ function backupDialog() {
     h("label", { class: "choice" }, h("input", { type: "checkbox", name: "full" }), h("span", {}, "Read every file again"), h("small", {}, "Normally files whose size and dates haven't changed are skipped without opening them.")),
   ], "Back up", (f) => submit({ kind: "ingest", source: f.source.value, store: f.store.value, full: f.full.checked }));
 }
+const alsoBackUp = () => h("label", { class: "choice" }, h("input", { type: "checkbox", name: "then", checked: true }), h("span", {}, "Then back it up"), h("small", {}, "The backup waits until the files are ready."));
+function testDialog() {
+  const store = S.stores.find((s) => s.practice);
+  const name = "~/doppel-practice/files-" + new Date().toTimeString().slice(0, 5).replace(":", "");
+  form("Make test data", [
+    h("p", {}, "Makes a folder of files with a known answer: exact copies, near copies and new data."),
+    h("label", { class: "field" }, h("span", {}, "New folder"), folderInput("to", name, name)),
+    h("label", { class: "field" }, h("span", {}, "Size"), h("input", { type: "text", name: "size", value: "200MiB", required: true, spellcheck: "false" })),
+    h("label", { class: "field" }, h("span", {}, "Store to keep it in"), folderInput("store", store ? tidy(store.path) : "~/doppel-practice/store", "~/doppel-practice/store"), h("small", {}, "Keep it out of your real stores. Damage and faults only work on a store with nothing but test data.")),
+    alsoBackUp(),
+  ], "Make test data", async (f) => {
+    await submit({ kind: "testdata", source: f.to.value, size: f.size.value });
+    if (f.then.checked) await submit({ kind: "ingest", source: f.to.value, store: f.store.value });
+  });
+}
+function changeDialog(p) {
+  const pct = h("input", { type: "range", name: "pct", min: 1, max: 50, value: 5 }), say = h("small");
+  const size = h("input", { type: "text", name: "size", value: "50MiB", spellcheck: "false", "aria-label": "How much" });
+  const radio = (v, label, note) => h("label", { class: "choice" }, h("input", { type: "radio", name: "what", value: v, checked: v === "change" }), h("span", {}, label), h("small", {}, note));
+  const show = () => { say.textContent = `${pct.value}% of the files`; }; pct.addEventListener("input", show); show();
+  const a = h("label", { class: "field", style: "margin-left:1.6rem" }, pct, say), b = h("div", { style: "margin-left:1.6rem", hidden: true }, size);
+  const { f } = form("Test data in " + base(p.source), [h("fieldset", {}, h("legend", {}, "What should happen"),
+    radio("change", "A day of work", "Edits, renames and deletes some files, and adds a few."), a,
+    radio("add", "Add new data", "New files. About 40% are copies or near copies of files already there."), b), alsoBackUp()],
+  "Change the files", async (f) => {
+    await submit(f.what.value === "add" ? { kind: "testdata", source: p.source, add: f.size.value } : { kind: "testdata", source: p.source, change: Number(pct.value) });
+    if (f.then.checked) await submit({ kind: "ingest", source: p.source, store: p.store });
+  });
+  f.addEventListener("change", () => { const add = f.what.value === "add"; a.hidden = add; b.hidden = !add; });
+}
 function restoreDialog(p, snap) {
   const target = folderInput("to", "~/restored/" + base(p.source), "~/restored");
   const over = h("input", { type: "checkbox", name: "overwrite" });
@@ -387,7 +426,7 @@ function gcDialog(s) {
 }
 $("new-backup").addEventListener("click", () => backupDialog());
 $("add-store").addEventListener("click", () => form("Add an existing store", [h("label", { class: "field" }, h("span", {}, "Store folder"), folderInput("path", "", "~/doppel-store"))], "Add store", (f) => api("POST", "/api/stores", { path: f.path.value })));
-for (const d of [$("dlg"), $("drawer"), $("view")]) d.addEventListener("click", (e) => { if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); } });
+for (const d of [$("dlg"), $("drawer"), $("view"), $("practice")]) d.addEventListener("click", (e) => { if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); } });
 
 /* ---------- looking inside ---------- */
 
@@ -483,6 +522,145 @@ function segments(s) {
   });
 }
 
+/* ---------- logs ---------- */
+
+function showLogs() {
+  let only = false;
+  const list = () => lookAt(() => api("GET", "/api/logs"), (d) => {
+    if (d.off) return [viewHead("Logs"), h("p", {}, "Logs are off, because DOPPEL_LOG_DIR is set to off.")];
+    const rows = d.runs.filter((r) => !only || r.state !== "ok" || r.warnings);
+    const about = { ok: "done", failed: "failed", crashed: "failed", unfinished: "interrupted" };
+    return [viewHead("Logs", `Every command of the last ${d.days} days, from here and from the terminal`, h("a", { class: "button", href: "/api/logs.zip", download: "doppel-logs.zip" }, "Download all")),
+      h("p", { class: "soft" }, "The download is for a bug report. It holds folder and file names, so look through it before you share it."),
+      h("label", { class: "choice" }, h("input", { type: "checkbox", checked: only, onchange: (e) => { only = e.target.checked; list(); } }), h("span", {}, "Only runs with problems")),
+      rows.length ? h("ul", { class: "tree logs" }, rows.map((r) => h("li", {}, h("button", { onclick: () => oneLog(r, list) }, mark(about[r.state]),
+        h("span", {}, "doppel " + r.command.replace(/ -log-format json| -progress 400ms/g, "").replaceAll(S.home + "/", "~/"), r.error && h("small", { class: "bad" }, r.error), r.state === "unfinished" && h("small", { class: "soft" }, "Still running, or killed"), r.warnings > 0 && h("small", { class: "soft" }, plural(r.warnings, "warning"))),
+        h("span", { class: "soft r" }, when(r.time)), h("span", { class: "r" }, r.took || ""))))) : h("p", { class: "soft" }, only ? "No problems." : "Nothing logged yet."),
+      d.count > d.runs.length && h("p", { class: "soft" }, `The newest ${num(d.runs.length)} of ${num(d.count)}.`), h("p", { class: "soft path" }, "Files: " + tidy(d.dir))];
+  });
+  list();
+}
+const oneLog = (r, back) => lookAt(() => api("GET", "/api/logs/" + encodeURIComponent(r.id)), (lines) => [viewHead("doppel " + r.command.split(" ")[0], `${when(r.time)}, run ${r.id}`, h("button", { onclick: back }, "All runs")),
+  h("p", { class: "path soft" }, "doppel " + r.command), h("pre", { class: "term", style: "height:auto;max-height:70vh", tabindex: "0" }, lines.map((l) => termLine({ log: true, text: JSON.stringify(l) })))]);
+$("logs-open").addEventListener("click", showLogs);
+
+/* ---------- practice ---------- */
+
+// The guided run is found again in the job history, so it survives a reload:
+// a step is done when its job ran after the job of the step before.
+const guide = /\/doppel-practice\/(\d[\d-]*)\/files$/;
+let faultData = null, faultStore = null;
+function practiceSteps(root, store, plan) {
+  const oldest = plan && plan.snapshots[0], used = (r) => r.spec.store === store, x = (r) => (r && r.result) || {};
+  const chunk = "A single new byte costs a whole chunk, about 16 KiB.";
+  return [
+    { name: "Make test data", button: "Make 200 MiB", go: () => submit({ kind: "testdata", source: root, size: "200MiB" }), is: (r) => r.spec.kind === "testdata",
+      ask: "Files with a known answer: copies, near copies and new data.", say: (r) => `${plural(x(r).files, "file")}. Keeping each different file once would take ${bytes(x(r).whole_bytes)}. Perfect chunking would take ${bytes(x(r).unique_bytes)}.` },
+    { name: "Back it up", button: "Back up", go: () => submit({ kind: "ingest", source: root, store }), is: (r) => r.spec.kind === "ingest" && used(r),
+      ask: "Predict: how much will the store hold? Compare it with the two numbers above.", say: (r) => `${bytes(x(r).new_bytes)} stored for ${bytes(x(r).bytes_read)} read.` },
+    { name: "Do a day of work", button: "Change 5%", go: () => submit({ kind: "testdata", source: root, change: 5 }), is: (r) => r.spec.kind === "testdata" && r.spec.change,
+      ask: "Edits, renames and deletes some files, and adds a few.", say: (r) => `${plural((x(r).appended || 0) + (x(r).inserted || 0), "file")} edited, ${num(x(r).renamed)} renamed, ${num(x(r).deleted)} deleted, ${num(x(r).added)} new. ${bytes(x(r).unique_bytes)} of it is new data.` },
+    { name: "Back up again", button: "Back up", go: () => submit({ kind: "ingest", source: root, store }), is: (r) => r.spec.kind === "ingest" && used(r),
+      ask: "Predict: will it store more or less than the new data above? Why?", say: (r) => `${bytes(x(r).new_bytes)} stored, and ${plural(x(r).skipped, "unchanged file")} not even opened. ${chunk}` },
+    { name: "Damage one byte", button: "Damage a byte", go: () => submit({ kind: "damage", store }), is: (r) => r.spec.kind === "damage" && used(r),
+      ask: "Flips one byte in the store, like a failing disk.", say: (r) => `Changed a byte in segment ${x(r).segment}. It is in a chunk that ${x(r).path} needs.` },
+    { name: "Verify", button: "Verify", go: () => submit({ kind: "verify", store }), is: (r) => r.spec.kind === "verify" && used(r), mayFail: true,
+      ask: "Predict: how many chunks are lost?", say: (r) => `${num(x(r).bad)} damaged and ${num(x(r).missing)} missing, of ${num(x(r).records)}. The job counts as failed, because a backup can't be restored completely.` },
+    { name: "Back up once more", button: "Back up", go: () => submit({ kind: "ingest", source: root, store }), is: (r) => r.spec.kind === "ingest" && used(r),
+      ask: "No file has changed since the last backup. Predict: will anything be stored?", say: (r) => `${bytes(x(r).new_bytes)} stored. A chunk of an unchanged file was gone, so that file was read again and the chunk repaired.` },
+    { name: "Verify again", button: "Verify", go: () => submit({ kind: "verify", store }), is: (r) => r.spec.kind === "verify" && used(r), mayFail: true,
+      ask: "Predict: is everything fine now?", say: (r) => `${num(x(r).bad)} damaged, ${num(x(r).missing)} missing. The bad bytes are still on disk, but nothing uses them.` },
+    { name: "Restore the oldest snapshot", button: "Restore", go: () => submit({ kind: "restore", store, snapshot: oldest.id, to: root.replace(/files$/, "restored"), overwrite: true }), is: (r) => r.spec.kind === "restore" && used(r),
+      ask: "It was made before the damage. Predict: does it work?", say: (r) => `${plural(x(r).files, "file")} restored, ${num(x(r).errors)} errors. The new chunk has the same hash, so old snapshots use it too.` },
+    { name: "Remove the bad bytes", button: "Reclaim space", go: () => submit({ kind: "gc", store, min_garbage: 1e-6 }), is: (r) => r.spec.kind === "gc" && used(r) && !r.spec.dry_run,
+      ask: "Copies what is in use to a new segment and deletes the damaged one.", say: (r) => `Freed ${bytes((x(r).freed_bytes || 0) - (x(r).copied_bytes || 0))}.` },
+    { name: "Verify one last time", button: "Verify", go: () => submit({ kind: "verify", store }), is: (r) => r.spec.kind === "verify" && used(r), mayFail: true,
+      ask: "This should be clean now.", say: (r) => (r.status === "done" ? `${num(x(r).records)} chunks, all intact.` : outcome(r)) },
+  ];
+}
+let practiceRoot = null;
+function openPractice() {
+  const last = S.runs.find((r) => r.spec.kind === "testdata" && guide.test(r.spec.source));
+  practiceRoot = practiceRoot || (last && last.spec.source) || newRoot();
+  $("practice").showModal(); renderPractice(); loadFaults();
+}
+function newRoot() {
+  const t = new Date(), two = (n) => String(n).padStart(2, "0");
+  return `${S.home}/doppel-practice/${t.getFullYear()}-${two(t.getMonth() + 1)}-${two(t.getDate())}-${two(t.getHours())}${two(t.getMinutes())}${two(t.getSeconds())}/files`;
+}
+function renderPractice() {
+  const root = practiceRoot, store = root.replace(/files$/, "store"), plan = S.plans.find((p) => p.source === root && p.store === store);
+  const steps = practiceSteps(root, store, plan), runs = S.runs.filter((r) => r.spec.source === root || r.spec.store === store).reverse();
+  let at = 0, now = steps.length;
+  steps.forEach((s, i) => {
+    if (i > now) return;
+    let k = runs.findIndex((r, j) => j >= at && s.is(r) && (r.status === "done" || (s.mayFail && r.status === "failed" && r.result)));
+    if (k >= 0) { s.run = runs[k]; at = k + 1; return; }
+    now = i;
+    s.live = runs.slice(at).filter(s.is).pop(); // running, or it went wrong
+  });
+  const box = $("practice"), scroll = box.scrollTop, key = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
+  const kept = box.querySelector("#fault-panel") || h("section", { id: "fault-panel", class: "panel" });
+  box.replaceChildren(h("div", {},
+    h("div", { class: "drawer-head" }, h("div", {}, h("h2", {}, "Practice"), h("p", { class: "soft" }, "Break a store and watch it recover. Everything stays in ", h("span", { class: "path" }, tidy(root.replace(/\/files$/, ""))), ".")), h("button", { "data-key": "p-test", onclick: testDialog }, "Make test data"), h("button", { onclick: () => box.close() }, "Close")),
+    h("ol", { class: "steps" }, steps.map((s, i) => {
+      const busy = s.live && active(s.live), wrong = s.live && !busy;
+      return h("li", { class: i > now ? "later" : "" },
+        h("div", {}, h("h3", {}, s.name), h("p", { class: "soft" }, s.ask),
+          s.run && h("p", {}, s.say(s.run)), busy && h("p", { "data-pace": s.live.id }, pace(s.live)), wrong && h("p", { class: "bad" }, outcome(s.live)),
+          (s.run || wrong) && h("div", { class: "row" }, h("button", { class: "link", onclick: () => openDrawer((s.run || s.live).id) }, "See the job"),
+            i === 1 && s.run && plan && plan.snapshots.length > 0 && h("button", { class: "link", onclick: () => browse(plan, plan.snapshots[0].id, "") }, "Look inside the backup"))),
+        s.run ? mark("done") : h("button", { class: i === now ? "primary" : "", "data-key": "step" + i, disabled: i !== now || busy, onclick: () => attempt(s.go()) }, busy ? "Working" : wrong ? "Try again" : s.button));
+    })),
+    now === steps.length && h("div", { class: "actions" }, h("button", { class: "primary", onclick: () => { practiceRoot = newRoot(); renderPractice(); loadFaults(); } }, "Start over in a new folder")),
+    kept,
+    h("p", { class: "soft" }, "When you're done, remove the practice stores from the list and delete ", h("span", { class: "path" }, "~/doppel-practice"), " yourself.")));
+  box.scrollTop = scroll;
+  if (key) { const el = box.querySelector(`[data-key="${CSS.escape(key)}"]`); if (el) el.focus({ preventScroll: true }); }
+}
+$("practice-open").addEventListener("click", openPractice);
+
+const faultWords = { "log.write": "Writing a chunk", "log.sync": "Saving to disk (fsync)", "log.read": "Reading a chunk", "source.read": "Reading a source file", "snapshot.save": "Saving the snapshot", "index.checkpoint": "Saving the index" };
+const actionWords = { error: (p) => (p === "log.write" ? "disk full" : "I/O error"), delay: () => "slow", torn: () => "cut short halfway", flip: () => "one wrong bit", kill: () => "doppel is killed" };
+const faultName = (f) => faultWords[f.point] + ": " + actionWords[f.action](f.point);
+async function loadFaults() {
+  const usable = S.stores.filter((s) => s.practice);
+  if (!usable.some((s) => s.path === faultStore)) faultStore = usable.length ? usable[usable.length - 1].path : null;
+  faultData = null;
+  if (faultStore) try { faultData = await api("GET", (await storeURL(faultStore)) + "/faults"); } catch { /* shown as no store */ }
+  drawFaults(usable);
+}
+function drawFaults(usable) {
+  const box = $("fault-panel"); if (!box) return;
+  const head = [h("h3", {}, "Make a job fail while it runs"), h("p", { class: "soft" }, "Arm a fault, then start a backup, restore or cleanup on the practice store and see what doppel does.")];
+  if (!faultData) { box.replaceChildren(...head, h("p", { class: "soft" }, "Back up some test data first. Faults only work on a store that holds nothing else.")); return; }
+  const store = h("select", { onchange: (e) => { faultStore = e.target.value; loadFaults(); } }, usable.map((s) => h("option", { value: s.path }, tidy(s.path)))); store.value = faultStore;
+  const what = h("select", { name: "what" }, faultData.points.map((p) => h("optgroup", { label: faultWords[p.name] }, p.actions.map((a) => h("option", { value: p.name + " " + a }, faultName({ point: p.name, action: a }))))));
+  const after = h("input", { type: "number", name: "after", min: 0, max: 1000000, value: 100, required: true }), times = h("input", { type: "number", name: "times", min: 0, max: 1000000, value: 1, required: true });
+  const hint = h("p", { class: "soft" });
+  const explain = () => { const [p, a] = what.value.split(" "); hint.textContent = a === "kill" ? "This ends doppel serve at once, like kill -9. Start it again in the terminal and look at the job and the store." : a === "delay" ? "Each one takes 200 ms longer." : p === "source.read" ? "The path doesn't matter: any test file can be hit." : "A \"How often\" of 0 means until you remove it."; };
+  what.addEventListener("change", () => { const p = what.value.split(" ")[0]; after.value = p === "snapshot.save" || p === "index.checkpoint" ? 0 : p === "log.sync" ? 10 : 100; times.value = what.value.endsWith("delay") ? 0 : 1; explain(); }); explain();
+  const f = h("form", { class: "fault-form" }, h("label", { class: "field" }, h("span", {}, "Fault"), what), h("label", { class: "field" }, h("span", {}, "Let pass first"), after), h("label", { class: "field" }, h("span", {}, "How often"), times), h("button", { type: "submit" }, "Arm"));
+  f.addEventListener("submit", async (e) => {
+    e.preventDefault(); const [point, action] = what.value.split(" ");
+    await attempt((async () => api("POST", (await storeURL(faultStore)) + "/faults", { point, action, after: Number(after.value), times: Number(times.value), ...(action === "delay" ? { delay_ms: 200 } : {}) }))());
+    refreshFaults();
+  });
+  box.replaceChildren(...head, h("label", { class: "field" }, h("span", {}, "Practice store"), store), f, hint, h("ul", { class: "faults", id: "faults" })); listFaults();
+}
+async function refreshFaults() { // keeps what is typed in the form
+  if (!faultStore || !faultData) return;
+  try { faultData = await api("GET", (await storeURL(faultStore)) + "/faults"); listFaults(); } catch { /* the next refresh will tell */ }
+}
+function listFaults() {
+  const ul = $("faults"); if (!ul) return;
+  ul.replaceChildren(...(faultData.faults.length ? faultData.faults.map((f) => {
+    const over = f.times > 0 && f.fired >= f.times;
+    return h("li", {}, h("span", {}, faultName(f)), h("span", { class: "soft" }, over ? `Fired ${plural(f.fired, "time")}, used up` : f.hits <= f.after && f.after ? `Armed, ${num(f.hits)} of ${num(f.after)} passed` : `Armed, fired ${plural(f.fired, "time")}`),
+      h("button", { onclick: () => attempt((async () => { await api("DELETE", (await storeURL(faultStore)) + "/faults/" + f.id); refreshFaults(); })()) }, "Remove"));
+  }) : [h("li", {}, h("span", { class: "soft" }, "No fault is armed."))]));
+}
+
 /* ---------- job details ---------- */
 
 async function openDrawer(id) {
@@ -499,7 +677,7 @@ function renderDrawer() {
   const r = drawerRun, x = r.result || {}, scroll = $("drawer").scrollTop, term = $("term"), pinned = !term || term.scrollTop + term.clientHeight > term.scrollHeight - 30, at = term ? term.scrollTop : 0;
   const cmd = r.command.map(quote).join(" ");
   const pre = h("pre", { class: "term", id: "term", tabindex: "0", "aria-label": "Output" }, (r.lines || []).map(termLine));
-  const s = r.spec, rows = [["Started", r.started ? when(r.started) : "Not yet"], ["Took", r.started ? dur(runTime(r)) : "\u2013"], s.source && ["Source", h("span", { class: "path" }, tidy(s.source))], ["Store", h("span", { class: "path" }, tidy(s.store))], s.to && ["Target", h("span", { class: "path" }, tidy(s.to))]];
+  const s = r.spec, rows = [["Started", r.started ? when(r.started) : "Not yet"], ["Took", r.started ? dur(runTime(r)) : "\u2013"], s.source && ["Source", h("span", { class: "path" }, tidy(s.source))], s.store && ["Store", h("span", { class: "path" }, tidy(s.store))], s.to && ["Target", h("span", { class: "path" }, tidy(s.to))]];
   $("drawer").replaceChildren(h("div", {},
     h("div", { class: "drawer-head" }, h("div", {}, h("h2", {}, heading(r)), h("p", { class: r.status === "failed" ? "bad" : "soft" }, outcome(r))), h("button", { onclick: () => $("drawer").close() }, "Close")),
     r.watched && h("div", { id: "live" }, streamFor("drawer", r), h("div", { class: "track" }, h("i")), h("p", { class: "live-nums" })),
@@ -535,6 +713,8 @@ function numbers(r, x) {
     case "gc": return facts([["Live", v(bytes(x.live_bytes))], ["Garbage", v(bytes(x.garbage_bytes))], ["Segments", v(num(x.segments))], ["Rewritten", v(num(x.compacted))], ["Copied", v(bytes(x.copied_bytes || 0))], [r.spec.dry_run ? "Would free" : "Freed", v(bytes((x.freed_bytes || 0) - (x.copied_bytes || 0)))]]);
     case "verify": return facts([["Chunks checked", v(num(x.records))], ["Damaged", v(num(x.bad))], ["Missing", v(num(x.missing))], ["Garbage records", v(num(x.garbage))]]);
   }
+  if (r.spec.kind === "testdata") return facts(r.spec.change ? [["Appended to", v(num(x.appended))], ["Edited inside", v(num(x.inserted))], ["Renamed", v(num(x.renamed))], ["Deleted", v(num(x.deleted))], ["New files", v(num(x.added))], ["New data", v(bytes(x.unique_bytes))]] : [["Files", v(num(x.files || x.added))], ["Size", v(bytes(x.bytes))], x.whole_bytes && ["Each file once", v(bytes(x.whole_bytes))], ["Perfect chunking", v(bytes(x.unique_bytes))]]);
+  if (r.spec.kind === "damage") return facts([["Segment", v(num(x.segment))], ["Byte", v(num(x.offset))], ["Chunk size", v(bytes(x.chunk_bytes))]]);
   return null;
 }
 const shades = ["var(--both)", "color-mix(in oklab, var(--both) 62%, var(--sheet))", "color-mix(in oklab, var(--both) 38%, var(--sheet))", "color-mix(in oklab, var(--soft) 45%, var(--sheet))", "color-mix(in oklab, var(--soft) 28%, var(--sheet))", "var(--line)", "var(--line)", "var(--line)"];
@@ -575,7 +755,7 @@ function termLine(l) {
 // job's real numbers. A blue chunk finds its twin already in the store and
 // merges into it; a pink one adds a new cell.
 function chunkStream(canvas, run, wire) {
-  const ctx = canvas.getContext("2d"), kind = run.spec.kind, back = kind === "restore", scan = kind === "gc" || kind === "verify" || kind === "forget";
+  const ctx = canvas.getContext("2d"), kind = run.spec.kind, back = kind === "restore", scan = kind === "gc" || kind === "verify" || ["forget", "testdata", "damage"].includes(kind);
   const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
   let ink = {}, W = 0, H = 0, raf = 0, prev = 0, due = 0, rate = 0, mix = null, on = false, head = 0;
   const cell = wire ? 7 : 9, gap = 3, step = cell + gap, flying = [], grid = [];
@@ -664,6 +844,7 @@ async function load() { // at most one request at a time, and always one after t
       render();
     } while (again);
   })();
+  if ($("practice").open && !faultData) loading.then(loadFaults, () => {});
   try { await loading; } catch { $("conn").hidden = false; } finally { loading = null; }
 }
 function connect() {
@@ -678,6 +859,7 @@ function connect() {
       drawerRun = { ...drawerRun, ...r, watched: drawerRun.watched, lines: drawerRun.lines, samples: drawerRun.samples };
       if (was !== r.status) renderDrawer(); else liveBlock(r);
     }
+    if ($("practice").open && !active(r)) refreshFaults();
   });
   es.addEventListener("line", (e) => {
     const d = JSON.parse(e.data);

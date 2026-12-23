@@ -512,6 +512,9 @@ func (s *Store) Use(fp segment.Fingerprint) (segment.Location, bool) { return s.
 // Lookup returns where fp is stored, for reading or inspection only. See Use.
 func (s *Store) Lookup(fp segment.Fingerprint) (segment.Location, bool) { return s.idx.Get(fp) }
 
+// Failed says why the store refuses new data, or nil. See segment.Log.Failed.
+func (s *Store) Failed() error { return s.log.Failed() }
+
 // Stats returns counters since Open.
 func (s *Store) Stats() Stats {
 	return Stats{Entries: s.idx.Len(), Log: s.log.Stats(), Orphans: s.orphans.Load(), Shared: s.shared.Load()}

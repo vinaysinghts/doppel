@@ -1414,6 +1414,355 @@
     },
     "description": "At most 5000 chunks; count says how many there are."
    }
+  },
+  "/v1/stores/{store}/faults": {
+   "get": {
+    "operationId": "listFaults",
+    "summary": "Faults armed on a practice store, and where faults are possible",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "faults",
+          "points"
+         ],
+         "properties": {
+          "faults": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Fault"
+           }
+          },
+          "points": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "required": [
+             "name",
+             "about",
+             "actions"
+            ],
+            "properties": {
+             "name": {
+              "type": "string"
+             },
+             "about": {
+              "type": "string"
+             },
+             "actions": {
+              "type": "array",
+              "items": {
+               "type": "string"
+              }
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "The server wasn't started with -practice, or the store holds more than test data",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store or fault",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The snapshots can't be read",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "operationId": "armFault",
+    "summary": "Make an operation of a practice store fail",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "point",
+         "action"
+        ],
+        "properties": {
+         "point": {
+          "type": "string",
+          "description": "Where: log.write, log.sync, log.read, source.read, snapshot.save or index.checkpoint"
+         },
+         "action": {
+          "type": "string",
+          "enum": [
+           "error",
+           "delay",
+           "torn",
+           "flip",
+           "kill"
+          ],
+          "description": "kill ends the whole server at once"
+         },
+         "delay_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "For delay: how long, at most 10000"
+         },
+         "after": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Let this many operations pass first"
+         },
+         "times": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Then fire this often. 0 means until removed; the default is 1"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Armed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Fault"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "No such point, or the action is not possible there",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "The server wasn't started with -practice, or the store holds more than test data",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store or fault",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The snapshots can't be read",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "delete": {
+    "operationId": "disarmFaults",
+    "summary": "Remove all faults of a store",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "removed"
+         ],
+         "properties": {
+          "removed": {
+           "type": "integer"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "The server wasn't started with -practice, or the store holds more than test data",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store or fault",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The snapshots can't be read",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores/{store}/faults/{fault}": {
+   "delete": {
+    "operationId": "disarmFault",
+    "summary": "Remove one fault",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "fault",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "removed"
+         ],
+         "properties": {
+          "removed": {
+           "type": "integer"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "The server wasn't started with -practice, or the store holds more than test data",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store or fault",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The snapshots can't be read",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -1681,6 +2030,63 @@
      "active": {
       "type": "boolean",
       "description": "New data goes here"
+     }
+    }
+   },
+   "Fault": {
+    "type": "object",
+    "required": [
+     "id",
+     "point",
+     "action",
+     "after",
+     "times",
+     "hits",
+     "fired"
+    ],
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "point": {
+      "type": "string",
+      "description": "Where: log.write, log.sync, log.read, source.read, snapshot.save or index.checkpoint"
+     },
+     "action": {
+      "type": "string",
+      "enum": [
+       "error",
+       "delay",
+       "torn",
+       "flip",
+       "kill"
+      ],
+      "description": "kill ends the whole server at once"
+     },
+     "delay_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "For delay: how long, at most 10000"
+     },
+     "after": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Let this many operations pass first"
+     },
+     "times": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Then fire this often. 0 means until removed; the default is 1"
+     },
+     "hits": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Operations seen"
+     },
+     "fired": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "How often it fired"
      }
     }
    }

@@ -60,6 +60,8 @@ type Server struct {
 	Stores *shared.Stores
 	Known  func() []string // folders of the stores clients may use
 
+	Practice bool // allow faults, on practice stores only
+
 	uploads chan struct{}
 }
 
@@ -89,6 +91,10 @@ func (s *Server) Routes() []Route {
 		{"GET", st + "/chunks/{sha256}", s.getChunk},
 		{"GET", st + "/chunks/{sha256}/users", s.users},
 		{"GET", st + "/segments", s.segments},
+		{"GET", st + "/faults", s.listFaults},
+		{"POST", st + "/faults", s.armFault},
+		{"DELETE", st + "/faults", s.disarmFaults},
+		{"DELETE", st + "/faults/{fault}", s.disarmFaults},
 		{"GET", st + "/snapshots", s.listSnapshots},
 		{"POST", st + "/snapshots", s.createSnapshot},
 		{"GET", st + "/snapshots/{snapshot}", s.getSnapshot},

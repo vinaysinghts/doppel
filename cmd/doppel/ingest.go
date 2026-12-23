@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/chunk"
+	"github.com/vinaysinghts/doppel/internal/faults"
 	"github.com/vinaysinghts/doppel/internal/manifest"
 	"github.com/vinaysinghts/doppel/internal/pool"
 	"github.com/vinaysinghts/doppel/internal/scan"
@@ -454,7 +455,7 @@ func ingestFile(ctx context.Context, s *store.Store, sp *chunk.Splitter, f scan.
 	defer in.Close()
 	b := s.NewBatch()
 	t1 := time.Now()
-	r.bytes, r.err = sp.Split(in, func(c chunk.Chunk) error {
+	r.bytes, r.err = sp.Split(faults.Reader(in, faults.SourceRead, f.Path), func(c chunk.Chunk) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

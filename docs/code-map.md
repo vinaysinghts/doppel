@@ -211,6 +211,16 @@ The index gets its locations from [`Batch.Commit`](../internal/store/store.go#L3
 when a chunk is stored, and from the checkpoint and the log when the store is
 opened ([`store.Open`](../internal/store/store.go#L129)).
 
+## 3g. Practice mode
+
+| You do | Runs | Which uses |
+|---|---|---|
+| Practice panel | `renderPractice`, `practiceSteps` (app.js) | the job history, to know which steps are done |
+| Make, add, change test data | `testdata` (cmd/doppel/testdata.go) | `practice.Marker` |
+| Damage a byte | `damage` (cmd/doppel/damage.go) | `shared.WhileClosed`, `practice.Store` |
+| Arm a fault | `armFault` (internal/api/faults.go) | `faults.Arm`; it fires in `faults.Hit` |
+| Logs | `serveLogs` (cmd/doppel/logs.go) | `runlog.Read`, `runlog.Bundle` |
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |

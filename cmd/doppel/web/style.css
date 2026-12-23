@@ -46,7 +46,8 @@ button.link:hover { text-decoration-color: currentColor; }
 .logo:hover .n { transform: translate(12px, 12px); }
 .logo:hover .d { transform: translate(-12px, -12px); }
 .headline { flex: 1 1 18rem; max-width: 44rem; }
-.top .primary { margin-left: auto; }
+.top .actions { margin-left: auto; }
+#h-activity { margin-right: auto; }
 .conn { color: var(--bad); }
 
 main { max-width: 76rem; margin: 0 auto; padding: 1.5rem clamp(1rem, 4vw, 2.5rem) 8rem; display: grid; gap: 3rem; }
@@ -195,6 +196,25 @@ a.button:hover { background: var(--sheet); }
 .segs i { width: 14px; height: 26px; border-radius: 3px; background: linear-gradient(to top, var(--both) var(--f), var(--new) var(--f)); }
 .segs .now { outline: 2px solid var(--dup); outline-offset: 1px; }
 
+/* practice */
+.steps { list-style: none; margin: 0; padding: 0; counter-reset: step; }
+.steps li { counter-increment: step; display: grid; grid-template-columns: 1.75rem minmax(0, 1fr) 9.5rem; gap: .25rem 1rem; border-top: 1px solid var(--line); padding: 1rem 0; min-height: 7.25rem; align-content: start; }
+.steps li::before { content: counter(step); font-weight: 600; color: var(--soft); }
+.steps li > div { display: grid; gap: .25rem; align-content: start; }
+.steps li > button { align-self: start; }
+.steps li > .mark { align-self: start; justify-self: end; }
+.steps li.later { color: var(--soft); }
+.steps .row { display: flex; gap: .25rem 1rem; flex-wrap: wrap; }
+.panel { display: grid; gap: 1rem; }
+.panel p { max-width: 65ch; }
+.fault-form { display: grid; grid-template-columns: minmax(0, 1fr) 9rem 9rem auto; gap: .75rem; align-items: end; }
+.fault-form input, input[type=number] { width: 100%; background: var(--sheet); border: 1px solid var(--soft); border-radius: 6px; padding: .5rem .625rem; }
+.faults { list-style: none; margin: 0; padding: 0; min-height: 3rem; }
+.faults li { display: flex; gap: 1rem; align-items: center; border-top: 1px solid var(--line); padding: .5rem 0; }
+.faults li > span:first-child { flex: 1; }
+.logs li button { grid-template-columns: 1.25rem minmax(0, 1fr) 9rem 5.5rem; }
+.logs small { display: block; font-size: .875rem; }
+
 #toasts { position: fixed; left: 50%; bottom: 5.25rem; translate: -50% 0; display: grid; gap: .5rem; z-index: 5; width: max-content; max-width: calc(100vw - 2rem); }
 .toast { background: var(--ink); color: var(--paper); border-radius: 8px; padding: .625rem 1rem; animation: open .2s ease-out; }
 
@@ -208,6 +228,10 @@ a.button:hover { background: var(--sheet); }
   .run .dur { display: none; }
   .tree button { grid-template-columns: 1.25rem minmax(0, 1fr) 5.5rem; }
   .tree .r:not(:last-child) { display: none; }
+  .steps li { grid-template-columns: 1.75rem minmax(0, 1fr); }
+  .steps li > button { grid-column: 2; justify-self: start; }
+  .fault-form { grid-template-columns: 1fr 1fr; }
+  .fault-form label:first-child { grid-column: 1 / -1; }
   .snap-panel .actions { margin-left: 0; }
   .dock-in { grid-template-columns: 1.25rem minmax(0, 1fr) auto; }
   .dock-nums, .dock .link { display: none; }
@@ -215,3 +239,4 @@ a.button:hover { background: var(--sheet); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+.tools { margin-top: .5rem; font-size: .9375rem; }

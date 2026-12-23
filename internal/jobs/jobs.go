@@ -32,6 +32,10 @@ const (
 	GC      = "gc"
 	Verify  = "verify"
 	Forget  = "forget"
+
+	// For practice only.
+	Testdata = "testdata" // make a folder of test files, or change it
+	Damage   = "damage"   // change one byte of a practice store
 )
 
 // Statuses.
@@ -53,8 +57,8 @@ const (
 // Spec says what to run.
 type Spec struct {
 	Kind       string  `json:"kind"`
-	Store      string  `json:"store"`
-	Source     string  `json:"source,omitempty"`   // ingest: folder; restore, forget: the snapshot's root, for display
+	Store      string  `json:"store"`              // empty for testdata
+	Source     string  `json:"source,omitempty"`   // ingest, testdata: folder; restore, forget: the snapshot's root, for display
 	Snapshot   string  `json:"snapshot,omitempty"` // restore, forget
 	To         string  `json:"to,omitempty"`       // restore
 	Only       string  `json:"only,omitempty"`     // restore: path prefix
@@ -62,10 +66,22 @@ type Spec struct {
 	Full       bool    `json:"full,omitempty"` // ingest: read unchanged files too
 	DryRun     bool    `json:"dry_run,omitempty"`
 	MinGarbage float64 `json:"min_garbage,omitempty"` // gc; 0 means the default
+	Size       string  `json:"size,omitempty"`        // testdata: how much to make
+	Add        string  `json:"add,omitempty"`         // testdata: add this much to a folder made earlier
+	Change     int     `json:"change,omitempty"`      // testdata: change this percent of the files instead
 }
 
 // Args is the command line for the spec, without logging flags.
 func (s Spec) Args() []string {
+	if s.Kind == Testdata {
+		if s.Change > 0 {
+			return []string{s.Kind, "-to", s.Source, "-change", strconv.Itoa(s.Change)}
+		}
+		if s.Add != "" {
+			return []string{s.Kind, "-to", s.Source, "-add", s.Add}
+		}
+		return []string{s.Kind, "-to", s.Source, "-size", s.Size}
+	}
 	a := []string{s.Kind, "-store", s.Store}
 	switch s.Kind {
 	case Ingest:
@@ -365,7 +381,9 @@ func (m *Manager) Submit(s Spec) (Run, error) {
 	r := &Run{ID: now.UTC().Format("20060102-150405.000") + "-" + hex.EncodeToString(id), Spec: s,
 		Command: append([]string{"doppel"}, s.Args()...), Status: Queued, Queued: now}
 	m.runs = append(m.runs, r)
-	m.addStore(s.Store)
+	if s.Store != "" {
+		m.addStore(s.Store)
+	}
 	if s.Kind == Ingest {
 		p, known := Plan{s.Source, s.Store}, false
 		for _, q := range m.cfg.Plans {
@@ -397,22 +415,24 @@ func (s Spec) weight() int {
 
 // conflict reports whether two jobs must not overlap.
 func conflict(a, b Spec) bool {
-	if a.Store == b.Store && (a.Kind == Verify || b.Kind == Verify || (a.Kind == GC && b.Kind == GC)) {
-		return true // verify runs alone, and one GC at a time
+	alone := func(s Spec) bool { return s.Kind == Verify || s.Kind == Damage }
+	if a.Store == b.Store && (alone(a) || alone(b) || (a.Kind == GC && b.Kind == GC)) {
+		return true // verify and damage run alone, and one GC at a time
 	}
-	// A restore changes files: don't let a backup read them, or another
-	// restore write them, at the same time.
+	// Restore and testdata change files: don't let a backup read them, or
+	// another job write them, at the same time.
 	touch := func(s Spec) string {
 		switch s.Kind {
-		case Ingest:
+		case Ingest, Testdata:
 			return s.Source
 		case Restore:
 			return s.To
 		}
 		return ""
 	}
+	writes := func(s Spec) bool { return s.Kind == Restore || s.Kind == Testdata }
 	pa, pb := touch(a), touch(b)
-	return pa != "" && pb != "" && (a.Kind == Restore || b.Kind == Restore) && (within(pa, pb) || within(pb, pa))
+	return pa != "" && pb != "" && (writes(a) || writes(b)) && (within(pa, pb) || within(pb, pa))
 }
 
 func within(p, dir string) bool {
@@ -555,7 +575,7 @@ func (m *Manager) line(r *Run, l Line) {
 				}
 				return // shown as a bar, not as hundreds of lines
 			case "ingest finished", "restore finished", "gc finished", "gc dry run",
-				"gc: nothing worth compacting", "verify finished":
+				"gc: nothing worth compacting", "verify finished", "testdata finished", "damage finished":
 				for _, k := range []string{"time", "level", "msg", "run_id", "cmd"} {
 					delete(f, k)
 				}
@@ -592,7 +612,7 @@ func (m *Manager) Cancel(id string) error {
 		return nil
 	case r.Status != Running:
 		return ErrFinished
-	case r.Spec.Kind == Forget:
+	case r.Spec.Kind == Forget || r.Spec.Kind == Testdata || r.Spec.Kind == Damage:
 		return ErrCantStop
 	}
 	r.canceled = true

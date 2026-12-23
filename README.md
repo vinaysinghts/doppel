@@ -52,6 +52,10 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
   `-change` plays a day of work on it.
 - `doppel logs`: what earlier runs did and why they failed. `triage logs`
   searches the incidents for the last failure.
+- `doppel serve -practice`: a guided round of breaking and repairing a store,
+  and faults on demand while jobs run: full disk, failed fsync, torn write,
+  flipped bit, slow disk, killed process. Only on test data
+  ([ADR 0025](docs/decisions/0025-practice-and-faults.md)).
 - "Look inside" in the UI: a snapshot's folders, a file's chunks, who else uses
   a chunk, and the segments of a store
   ([ADR 0023](docs/decisions/0023-logs-test-data-viewer.md)).
@@ -87,14 +91,26 @@ go run ./cmd/chunkstat -min 2 -avg 8 -max 64 ~/Downloads
 go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 ```
 
+The web UI does all of it, for all your stores at once. It remembers the stores
+you use; add one made in the terminal with "Add an existing store".
+
+```bash
+# then open http://127.0.0.1:7420
+go run ./cmd/doppel serve
+# the same, with test data, damage and faults to practice on
+go run ./cmd/doppel serve -practice
+```
+
+Or in the terminal:
+
 ```bash
 # writes real data
 go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents
-# then open http://127.0.0.1:7420
-go run ./cmd/doppel serve -store ~/doppel-store
 # test data with a known answer, then a day of work on it
 go run ./cmd/doppel testdata -to /tmp/work -size 500MiB
 go run ./cmd/doppel testdata -to /tmp/work -change 5
+# break one byte of a store that holds only test data, then verify and back up again
+go run ./cmd/doppel damage -store /tmp/store
 
 # what failed today, one run in full, and a zip for a bug report
 go run ./cmd/doppel logs -errors
@@ -109,7 +125,7 @@ curl -s http://127.0.0.1:7420/v1/stores
 # while serve runs
 curl -s http://127.0.0.1:7420/metrics | grep ^doppel
 # for the next line, on a Mac
-go run ./cmd/doppel serve -store ~/doppel-store -metrics-addr 127.0.0.1:7421
+go run ./cmd/doppel serve -metrics-addr 127.0.0.1:7421
 # Grafana on http://127.0.0.1:3000
 docker compose -f deploy/monitoring/compose.yml up -d
 go run ./cmd/doppel verify -store ~/doppel-store

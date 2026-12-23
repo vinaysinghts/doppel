@@ -614,6 +614,22 @@ flowchart LR
   segs --> files[segment file sizes]
 ```
 
+## 19. Practice mode and faults
+
+[ADR 0025](decisions/0025-practice-and-faults.md).
+
+```mermaid
+flowchart LR
+  ui[Practice panel] --> arm["POST /v1/stores/ID/faults"]
+  arm --> gate{"-practice, and<br/>only test data?"}
+  gate -- no --> no[403]
+  gate -- yes --> rules[("armed rules")]
+  job[backup, restore, GC] --> hit{"faults.Hit<br/>at 6 points"}
+  rules --> hit
+  hit -- "nothing armed" --> disk[(disk)]
+  hit -- armed --> bad["error, delay, torn write,<br/>flipped bit, kill"]
+```
+
 ## Open questions (shown nowhere above yet)
 
 - **APFS clones and reflinks** appear as duplicates but share blocks, so deleting one may free little. (Hardlinks: solved in week 2, [ADR 0003](decisions/0003-exclude-hardlinks.md).)

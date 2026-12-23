@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,6 +36,7 @@ type runIO struct {
 
 	mu   sync.Mutex
 	said []string // the last lines that are not log records
+	bad  string   // the last error that was only logged
 }
 
 func (r *runIO) Write(b []byte) (int, error) {
@@ -41,6 +44,12 @@ func (r *runIO) Write(b []byte) (int, error) {
 	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "{") && !strings.HasPrefix(l, "time=") {
 			r.said = append(r.said, l)
+		} else if strings.Contains(l, `"level":"ERROR"`) || strings.Contains(l, " level=ERROR ") {
+			r.bad = l
+			var f struct{ Msg, Path, Err string }
+			if json.Unmarshal([]byte(l), &f) == nil {
+				r.bad = strings.TrimSpace(f.Msg + ": " + strings.TrimSpace(f.Path+" "+f.Err))
+			}
 		}
 	}
 	if n := len(r.said); n > 5 {
@@ -81,6 +90,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	rio.mu.Lock()
 	why := strings.TrimPrefix(strings.Join(rio.said, " | "), "doppel: ")
+	if why == "" {
+		why = rio.bad
+	}
 	rio.mu.Unlock()
 	level := slog.LevelError
 	if code == 130 {
@@ -155,50 +167,68 @@ func logs(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// listRuns prints one row per run.
-func listRuns(w io.Writer, lines []runlog.Line) {
-	type row struct {
-		first           runlog.Line
-		state, took, on string
-		warn            int
-	}
-	runs := map[string]*row{}
-	var order []string
+// runRow sums up one run.
+type runRow struct {
+	ID       string    `json:"id"`
+	Time     time.Time `json:"time"`
+	Command  string    `json:"command"`
+	State    string    `json:"state"` // ok, failed, crashed, or unfinished: running or killed
+	Error    string    `json:"error,omitempty"`
+	Took     string    `json:"took,omitempty"`
+	Warnings int       `json:"warnings"`
+}
+
+// sumRuns makes one row per run, oldest first.
+func sumRuns(lines []runlog.Line) []*runRow {
+	runs := map[string]*runRow{}
+	out := []*runRow{}
 	for _, l := range lines {
 		r := runs[l.Run]
 		if r == nil {
-			r = &row{first: l, state: "running or killed"}
+			r = &runRow{ID: l.Run, Time: l.Time, Command: l.Cmd, State: "unfinished"}
 			runs[l.Run] = r
-			order = append(order, l.Run)
+			out = append(out, r)
 		}
 		switch l.Msg {
 		case "command started":
 			var args []string
 			json.Unmarshal(l.Raw["args"], &args)
-			r.on = strings.Join(args, " ")
+			r.Command = strings.Join(args, " ")
 		case "command finished":
-			r.state, r.took = "ok", l.Str("took")
+			r.State, r.Took = "ok", l.Str("took")
 		case "command failed":
-			r.state, r.took = "FAILED: "+l.Str("error"), l.Str("took")
+			r.State, r.Took, r.Error = "failed", l.Str("took"), l.Str("error")
 		case "command crashed":
-			r.state = "CRASHED: " + l.Str("panic")
+			r.State, r.Error = "crashed", l.Str("panic")
 		default:
 			if l.Level == "WARN" || l.Level == "ERROR" {
-				r.warn++
+				r.Warnings++
 			}
 		}
 	}
-	if len(order) == 0 {
+	return out
+}
+
+// listRuns prints one row per run.
+func listRuns(w io.Writer, lines []runlog.Line) {
+	rows := sumRuns(lines)
+	if len(rows) == 0 {
 		fmt.Fprintln(w, "no runs in this time")
 		return
 	}
-	for _, id := range order {
-		r := runs[id]
-		fmt.Fprintf(w, "%s  %s  %-9s %s", r.first.Time.Local().Format("2006-01-02 15:04:05"), id, r.took, r.state)
-		if r.warn > 0 {
-			fmt.Fprintf(w, "  (%d warnings)", r.warn)
+	for _, r := range rows {
+		state := r.State
+		switch state {
+		case "unfinished":
+			state = "running or killed"
+		case "failed", "crashed":
+			state = strings.ToUpper(state) + ": " + r.Error
 		}
-		fmt.Fprintf(w, "\n    doppel %s\n", r.on)
+		fmt.Fprintf(w, "%s  %s  %-9s %s", r.Time.Local().Format("2006-01-02 15:04:05"), r.ID, r.Took, state)
+		if r.Warnings > 0 {
+			fmt.Fprintf(w, "  (%d warnings)", r.Warnings)
+		}
+		fmt.Fprintf(w, "\n    doppel %s\n", r.Command)
 	}
 	fmt.Fprintln(w, "\ndoppel logs -run ID shows one run; -run last-failed the last one that failed")
 }
@@ -255,4 +285,64 @@ func about(stores []string) []byte {
 		}
 	}
 	return b.Bytes()
+}
+
+const logDays = 7 // how far back the UI looks
+
+// serveLogs gives the UI the same three things as the logs command: the list
+// of runs, the lines of one, and a zip for a bug report.
+func serveLogs(mux *http.ServeMux, stores func() []string) {
+	read := func(w http.ResponseWriter, fn func(runlog.Line)) bool {
+		err := runlog.Read(runlog.Dir(), time.Now().AddDate(0, 0, -logDays), fn)
+		if err != nil {
+			replyErr(w, err)
+		}
+		return err == nil
+	}
+	mux.HandleFunc("GET /api/logs", func(w http.ResponseWriter, r *http.Request) {
+		if runlog.Dir() == "" {
+			reply(w, 200, map[string]any{"off": true, "runs": []*runRow{}})
+			return
+		}
+		var lines []runlog.Line
+		if !read(w, func(l runlog.Line) {
+			switch l.Msg { // enough for the list; all lines of a week would be a lot
+			case "command started", "command finished", "command failed", "command crashed":
+			default:
+				if l.Level != "WARN" && l.Level != "ERROR" {
+					return
+				}
+			}
+			lines = append(lines, l)
+		}) {
+			return
+		}
+		rows := sumRuns(lines)
+		slices.Reverse(rows)
+		reply(w, 200, map[string]any{"dir": runlog.Dir(), "days": logDays, "count": len(rows), "runs": rows[:min(len(rows), 300)]})
+	})
+	mux.HandleFunc("GET /api/logs/{run}", func(w http.ResponseWriter, r *http.Request) {
+		out := []json.RawMessage{}
+		if !read(w, func(l runlog.Line) {
+			if l.Run == r.PathValue("run") {
+				b, _ := json.Marshal(l.Raw)
+				if out = append(out, b); len(out) > 2000 {
+					out = out[1:]
+				}
+			}
+		}) {
+			return
+		}
+		reply(w, 200, out)
+	})
+	mux.HandleFunc("GET /api/logs.zip", func(w http.ResponseWriter, r *http.Request) {
+		var b bytes.Buffer
+		if err := runlog.Bundle(&b, runlog.Dir(), time.Now().AddDate(0, 0, -logDays), map[string][]byte{"about.txt": about(stores())}); err != nil {
+			replyErr(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", `attachment; filename="doppel-logs.zip"`)
+		w.Write(b.Bytes())
+	})
 }

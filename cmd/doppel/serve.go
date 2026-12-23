@@ -20,6 +20,7 @@ import (
 
 	"github.com/vinaysinghts/doppel/internal/api"
 	"github.com/vinaysinghts/doppel/internal/jobs"
+	"github.com/vinaysinghts/doppel/internal/practice"
 	"github.com/vinaysinghts/doppel/internal/shared"
 	"github.com/vinaysinghts/doppel/internal/snapshot"
 	"github.com/vinaysinghts/doppel/internal/store"
@@ -34,10 +35,11 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fl.SetOutput(stderr)
 	addr := fl.String("addr", "127.0.0.1:7420", "address to listen on; this machine only")
 	stateDir := fl.String("state", "", "folder for job history (default: doppel in your user config folder)")
-	storeDir := fl.String("store", "", "also list this store")
+	storeDir := fl.String("store", "", "also list this store; the UI remembers it from then on")
 	metricsAddr := fl.String("metrics-addr", "", "also serve /metrics, and nothing else, on this address; needed when Prometheus runs in a container")
+	practiceMode := fl.Bool("practice", false, "offer test data, damage and faults in the UI and the API; they only work on test data")
 	if err := fl.Parse(args); err != nil || fl.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: doppel serve [-addr 127.0.0.1:7420] [-store DIR] [-state DIR] [-metrics-addr 127.0.0.1:7421]")
+		fmt.Fprintln(stderr, "usage: doppel serve [-practice] [-addr 127.0.0.1:7420] [-store DIR] [-state DIR] [-metrics-addr 127.0.0.1:7421]")
 		return 2
 	}
 	host, _, err := net.SplitHostPort(*addr)
@@ -97,7 +99,7 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		go metricsSrv.Serve(mln)
 		fmt.Fprintf(stdout, "metrics: http://%s/metrics (anyone who can reach this address can read folder names and sizes)\n", mln.Addr())
 	}
-	srv := &http.Server{Handler: newHandler(m, mt, stores), ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError), ReadHeaderTimeout: 5 * time.Second,
+	srv := &http.Server{Handler: newHandler(m, mt, stores, *practiceMode), ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError), ReadHeaderTimeout: 5 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }} // ends event streams on Ctrl-C
 	go srv.Serve(ln)
 	fmt.Fprintf(stdout, "doppel UI: http://%s\njob history: %s\nCtrl-C stops the server and any running job\n", ln.Addr(), *stateDir)
@@ -152,11 +154,15 @@ func guard(next http.Handler) http.Handler {
 
 const eventsRoute = "GET /api/events"
 
-func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores) http.Handler {
+func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, practiceMode bool) http.Handler {
 	web, _ := fs.Sub(webFiles, "web")
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
-	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) { reply(w, 200, readState(m)) })
+	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
+		st := readState(m)
+		st.Practice = practiceMode
+		reply(w, 200, st)
+	})
 	mux.HandleFunc("GET /api/runs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		run, err := m.Get(r.PathValue("id"))
 		if err != nil {
@@ -168,6 +174,10 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores) http.
 	mux.HandleFunc("POST /api/runs", func(w http.ResponseWriter, r *http.Request) {
 		var req runRequest
 		if !decode(w, r, &req) {
+			return
+		}
+		if (req.Kind == jobs.Testdata || req.Kind == jobs.Damage) && !practiceMode {
+			replyErr(w, badRequest{errors.New("start the server with doppel serve -practice to use this")})
 			return
 		}
 		spec, err := req.spec()
@@ -212,8 +222,11 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores) http.
 		reply(w, 200, struct{}{})
 	})
 	mux.HandleFunc("GET /api/folders", listFolders)
+	serveLogs(mux, func() []string { s, _ := m.Config(); return s })
 	mux.HandleFunc(eventsRoute, func(w http.ResponseWriter, r *http.Request) { events(m, w, r) })
-	for _, rt := range api.New(stores, func() []string { s, _ := m.Config(); return s }).Routes() {
+	v1 := api.New(stores, func() []string { s, _ := m.Config(); return s })
+	v1.Practice = practiceMode
+	for _, rt := range v1.Routes() {
 		mux.HandleFunc(rt.Method+" "+rt.Path, rt.Handle)
 	}
 	mux.Handle("GET /metrics", mt.handler())
@@ -331,6 +344,36 @@ type runRequest struct {
 func (q runRequest) spec() (jobs.Spec, error) {
 	s := q.Spec
 	var err error
+	if s.Kind == jobs.Testdata {
+		s.Store = ""
+		if s.Source, err = cleanPath(s.Source); err != nil {
+			return s, fmt.Errorf("folder: %w", err)
+		}
+		if s.Change < 0 || s.Change > 100 {
+			return s, errors.New("change between 1 and 100% of the files")
+		}
+		size := s.Size
+		if s.Add != "" {
+			size = s.Add
+		}
+		if n, err := parseSize(size); s.Change == 0 && (err != nil || n > 20<<30) {
+			return s, errors.New("the size must be like 200MiB, and at most 20GiB")
+		}
+		if s.Change > 0 || s.Add != "" {
+			if !practice.Folder(s.Source) {
+				return s, fmt.Errorf("%s was not made as test data, so it is not changed", s.Source)
+			}
+			return s, nil
+		}
+		// Make the folder now, so that a backup of it can be queued right behind.
+		if err := os.MkdirAll(s.Source, 0o755); err != nil {
+			return s, err
+		}
+		if old, err := os.ReadDir(s.Source); err != nil || len(old) > 0 {
+			return s, fmt.Errorf("%s already has files in it. Pick a new folder", s.Source)
+		}
+		return s, nil
+	}
 	if s.Store, err = cleanPath(s.Store); err != nil {
 		return s, fmt.Errorf("store: %w", err)
 	}
@@ -387,7 +430,7 @@ func (q runRequest) spec() (jobs.Spec, error) {
 		if s.MinGarbage < 0 || s.MinGarbage > 1 {
 			return s, errors.New("the garbage threshold must be between 0 and 100%")
 		}
-	case jobs.Verify, jobs.Forget:
+	case jobs.Verify, jobs.Forget, jobs.Damage:
 	default:
 		return s, fmt.Errorf("unknown job kind %q", s.Kind)
 	}
@@ -406,6 +449,7 @@ type planInfo struct {
 	Source    string     `json:"source"`
 	Store     string     `json:"store"`
 	Snapshots []snapInfo `json:"snapshots"` // oldest first
+	Practice  bool       `json:"practice"`  // the source is test data
 }
 
 type storeInfo struct {
@@ -414,14 +458,16 @@ type storeInfo struct {
 	Snapshots     int    `json:"snapshots"`
 	SnapshotBytes int64  `json:"snapshot_bytes"` // sum over snapshots: the size without dedupe
 	DiskFree      int64  `json:"disk_free"`      // -1 = unknown
+	Practice      bool   `json:"practice"`       // holds only test data: may be damaged on purpose
 	Error         string `json:"error,omitempty"`
 }
 
 type state struct {
-	Home   string      `json:"home"`
-	Stores []storeInfo `json:"stores"`
-	Plans  []planInfo  `json:"plans"`
-	Runs   []jobs.Run  `json:"runs"`
+	Home     string      `json:"home"`
+	Stores   []storeInfo `json:"stores"`
+	Plans    []planInfo  `json:"plans"`
+	Runs     []jobs.Run  `json:"runs"`
+	Practice bool        `json:"practice"` // doppel serve -practice
 }
 
 // readState collects everything the page shows. It never opens a store, so it
@@ -438,7 +484,7 @@ func readState(m *jobs.Manager) state {
 		if !ok {
 			i = len(st.Plans)
 			at[p] = i
-			st.Plans = append(st.Plans, planInfo{Source: p.Source, Store: p.Store, Snapshots: []snapInfo{}})
+			st.Plans = append(st.Plans, planInfo{Source: p.Source, Store: p.Store, Snapshots: []snapInfo{}, Practice: practice.Folder(p.Source)})
 		}
 		return &st.Plans[i]
 	}
@@ -456,6 +502,7 @@ func readState(m *jobs.Manager) state {
 		if err != nil {
 			info.Error = err.Error()
 		}
+		_, info.Practice = practice.Store(snaps)
 		for _, s := range snaps {
 			info.Snapshots++
 			info.SnapshotBytes += s.Bytes
