@@ -50,6 +50,11 @@ The format on disk doesn't change. A test pins the size.
 | after, 1 worker | 3.7-4.0 s | 229 MiB |
 | after, 2 workers | 2.5-2.7 s | 229 MiB |
 
+On an 18-core Mac with 134.5 GB in 502 segments: **97.3 s before, 14.2 s
+after**. Reading and hashing took 10.2 s of that (12.3 GiB/s, the same speed
+as hashing plain files there). The other 4.0 s is the snapshot check, the part
+that is still sequential: once 4% of the time, now 28%.
+
 Reading once gave more than the second core did. Index for 6,970,704 chunks:
 543 MiB before, 476 MiB after (81.8 and 71.7 bytes per entry).
 
