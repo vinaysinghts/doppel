@@ -36,6 +36,8 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
 
   ![The doppel web UI during a backup](docs/ui.png)
 
+  ![One file, chunk by chunk, and the files that share a chunk](docs/look-inside.png)
+
 - Monitoring: `doppel serve` reports Prometheus metrics at `/metrics`.
   [`deploy/monitoring`](deploy/monitoring) starts Prometheus with tested alert
   rules and a Grafana dashboard
