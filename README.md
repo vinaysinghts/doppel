@@ -122,6 +122,8 @@ go run ./cmd/triage logs
 
 # while serve runs: back up through its API, twice
 go run ./cmd/doppel push -store ~/doppel-store ~/Pictures
+# read every file again, even unchanged ones
+go run ./cmd/doppel push -full -store ~/doppel-store ~/Pictures
 # the API: list stores, then look around
 curl -s http://127.0.0.1:7420/v1/stores
 # while serve runs

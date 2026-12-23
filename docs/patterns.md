@@ -592,6 +592,20 @@ changes a pattern.
 - **Why:** a hand-written description drifts from the code unless a test
   compares them.
 
+### Merge join
+- **Where:** `baseList.find` in `internal/api/api.go`.
+- **Why:** both file lists are sorted by path. Walking them side by side
+  compares a million files with one entry of each in memory.
+
+### Move the question to the data
+- **Where:** `POST .../compare`.
+- **Why:** the old list is on the server. Sending names there is cheaper than
+  sending the list here, and only the server knows if the chunks still exist.
+
+### Check, then check again at the commit
+- **Where:** `compare`, then `"same"` in `createSnapshot`.
+- **Why:** the first answer may be out of date by the time it is used (TOCTOU).
+
 ## Sharing patterns
 
 ### Borrowing with reference counting

@@ -37,7 +37,8 @@ type client struct {
 	http *http.Client
 	try  int // attempts for one request
 
-	requests, retries, sent atomic.Int64
+	requests, retries atomic.Int64
+	sent, lists       atomic.Int64 // bytes of chunks, and of file names and dates
 }
 
 // do sends one request, and again if the server is busy or the connection
@@ -131,9 +132,10 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fl.SetOutput(stderr)
 	server := fl.String("server", "http://127.0.0.1:7420", "address of doppel serve")
 	to := fl.String("store", "", "the server's store: its ID or folder")
+	full := fl.Bool("full", false, "read every file, even ones unchanged since the last snapshot")
 	workers := fl.Int("workers", 0, "files sent at once (0 = one per CPU)")
 	if err := fl.Parse(args); err != nil || *to == "" || fl.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: doppel push [-server URL] -store ID|DIR PATH")
+		fmt.Fprintln(stderr, "usage: doppel push [-server URL] [-full] -store ID|DIR PATH")
 		return 2
 	}
 	die := func(err error) int {
@@ -180,10 +182,26 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var snap api.Snapshot
 	var errs []error
 	var read int64
+	var todo []job
 	for round := 1; ; round++ {
 		files := make([]*api.File, len(jobs))
 		errs, read = nil, 0
-		err := pool.Run(ctx, jobs, *workers, func() func(context.Context, job) pushed {
+		base := ""
+		todo = jobs
+		if !*full {
+			if base, todo, err = c.changed(ctx, root, jobs); err != nil {
+				return die(err)
+			}
+			for _, j := range jobs { // overwritten below for those that changed
+				f := describe(j)
+				f.Same = true
+				files[j.idx] = &f
+			}
+			for _, j := range todo {
+				files[j.idx] = nil
+			}
+		}
+		err := pool.Run(ctx, todo, *workers, func() func(context.Context, job) pushed {
 			sp, _ := chunk.NewFastCDC(params)
 			return func(ctx context.Context, j job) pushed {
 				f, err := c.sendFile(ctx, sp, j)
@@ -208,19 +226,23 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		var list bytes.Buffer
 		enc := json.NewEncoder(&list)
-		enc.Encode(map[string]string{"root": root, "chunking": "fastcdc 4/16/128 KiB"})
+		enc.Encode(map[string]string{"root": root, "chunking": "fastcdc 4/16/128 KiB", "base": base})
 		for _, f := range files {
 			if f != nil {
 				enc.Encode(f)
 			}
 		}
+		c.lists.Add(int64(list.Len()))
 		err = c.do(ctx, "POST", c.base+"/snapshots", "application/x-ndjson", list.Bytes(), &snap)
 		var refused *api.Error
 		if errors.As(err, &refused) && refused.Code == "missing_chunks" && round < 3 {
-			// A garbage collection ran after we asked. Going over the files
-			// again sends exactly what is gone.
+			// A garbage collection ran after we asked. Asking again names the
+			// files that need the missing chunks, and exactly those are sent.
 			fmt.Fprintf(stdout, "%d chunks were garbage collected meanwhile; sending them again\n", refused.MissingCount)
 			continue
+		}
+		if errors.As(err, &refused) && refused.Code == "no_snapshot" && round < 3 {
+			continue // the base was forgotten meanwhile: compare with another
 		}
 		if err != nil {
 			return die(err)
@@ -229,10 +251,11 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	took := time.Since(start)
 	sent := c.sent.Load()
-	fmt.Fprintf(stdout, "read %d files, %s in %s\n", snap.Files, units.Bytes(read), took.Round(time.Millisecond))
-	fmt.Fprintf(stdout, "sent %s in %d requests (%d retries)", units.Bytes(sent), c.requests.Load(), c.retries.Load())
+	fmt.Fprintf(stdout, "%d files, %s in %s\n", snap.Files, units.Bytes(snap.Bytes), took.Round(time.Millisecond))
+	fmt.Fprintf(stdout, "unchanged since the last snapshot, not opened: %d files\nread: %d files, %s\n", len(jobs)-len(todo), len(todo), units.Bytes(read))
+	fmt.Fprintf(stdout, "sent %s of chunks and %s of file lists in %d requests (%d retries)", units.Bytes(sent), units.Bytes(c.lists.Load()), c.requests.Load(), c.retries.Load())
 	if read > 0 {
-		fmt.Fprintf(stdout, "; %.1f%% didn't have to travel", 100*max(0, 1-float64(sent)/float64(read)))
+		fmt.Fprintf(stdout, "; %.1f%% of what was read didn't have to travel", 100*max(0, 1-float64(sent)/float64(read)))
 	}
 	fmt.Fprintf(stdout, "\nsnapshot: %s (%d files)\n", snap.ID, snap.Files)
 	for _, e := range errs {
@@ -244,6 +267,52 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func describe(j job) api.File {
+	size, mt, ct, ino := j.file.State.Fields()
+	return api.File{Path: j.rel, Mode: uint32(j.file.Mode.Perm()), Size: size, MTimeNs: mt, CTimeNs: ct, Inode: ino}
+}
+
+// changed asks the server which files differ from the newest snapshot of root.
+// Without such a snapshot, base is "" and every file has to be read.
+func (c *client) changed(ctx context.Context, root string, jobs []job) (base string, todo []job, err error) {
+	var all struct{ Snapshots []api.Snapshot }
+	if err := c.do(ctx, "GET", c.base+"/snapshots?root="+url.QueryEscape(root), "", nil, &all); err != nil {
+		return "", nil, err
+	}
+	if len(all.Snapshots) == 0 {
+		return "", jobs, nil
+	}
+	base = all.Snapshots[0].ID // newest first
+	var list bytes.Buffer
+	enc := json.NewEncoder(&list)
+	for _, j := range jobs {
+		enc.Encode(describe(j))
+	}
+	var got struct {
+		Files   int
+		Changed []int
+	}
+	c.lists.Add(int64(list.Len()))
+	err = c.do(ctx, "POST", c.base+"/snapshots/"+base+"/compare", "application/x-ndjson", list.Bytes(), &got)
+	var refused *api.Error
+	if errors.As(err, &refused) && refused.Code != "busy" {
+		return "", jobs, nil // forgotten, or damaged: reading everything always works
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if got.Files != len(jobs) {
+		return "", nil, fmt.Errorf("the server compared %d files, but %d were sent", got.Files, len(jobs))
+	}
+	for _, i := range got.Changed {
+		if i < 0 || i >= len(jobs) {
+			return "", nil, fmt.Errorf("the server named file %d of %d", i, len(jobs))
+		}
+		todo = append(todo, jobs[i])
+	}
+	return base, todo, nil
+}
+
 // serverError marks a failure of the server or the network, which ends the
 // push. Any other error concerns one file, which is left out and reported.
 type serverError struct{ error }
@@ -252,8 +321,7 @@ func (e serverError) Unwrap() error { return e.error }
 
 // sendFile cuts one file into chunks and sends those the store lacks.
 func (c *client) sendFile(ctx context.Context, sp *chunk.Splitter, j job) (api.File, error) {
-	size, mt, ct, ino := j.file.State.Fields()
-	f := api.File{Path: j.rel, Mode: uint32(j.file.Mode.Perm()), Size: size, MTimeNs: mt, CTimeNs: ct, Inode: ino}
+	f := describe(j)
 	in, err := scan.OpenStable(j.file)
 	if err != nil {
 		return f, err

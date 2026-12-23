@@ -12,10 +12,10 @@ import (
 	"testing"
 )
 
-func pushTo(t *testing.T, url, st, src string) (string, int) {
+func pushTo(t *testing.T, url, st, src string, flags ...string) (string, int) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code := run(context.Background(), []string{"push", "-server", url, "-store", st, src}, &out, &errOut)
+	code := run(context.Background(), append(append([]string{"push", "-server", url, "-store", st}, flags...), src), &out, &errOut)
 	return out.String() + errOut.String(), code
 }
 
@@ -56,8 +56,16 @@ func TestPushAndRestore(t *testing.T) {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
 	out, code = pushTo(t, srv.URL, st, tree)
-	if code != 0 || !strings.Contains(out, "sent 0 B") || !strings.Contains(out, "100.0% didn't have to travel") {
+	if code != 0 || !strings.Contains(out, "sent 0 B") || !strings.Contains(out, "read: 0 files") {
 		t.Fatalf("second push, exit %d\n%s", code, out)
+	}
+	// One changed file: only that one is read. All of them with -full.
+	os.WriteFile(filepath.Join(tree, "extra"), append(extra, "more"...), 0o600)
+	if out, code = pushTo(t, srv.URL, st, tree); code != 0 || !strings.Contains(out, "read: 1 files") {
+		t.Fatalf("push after one change, exit %d\n%s", code, out)
+	}
+	if out, code = pushTo(t, srv.URL, st, tree, "-full"); code != 0 || !strings.Contains(out, "not opened: 0 files") || !strings.Contains(out, "100.0% of what was read didn't have to travel") {
+		t.Fatalf("full push, exit %d\n%s", code, out)
 	}
 
 	to := filepath.Join(t.TempDir(), "out")
@@ -122,5 +130,24 @@ func TestAPIIsGuarded(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusForbidden {
 		t.Errorf("a request another web page could send got %d", res.StatusCode)
+	}
+}
+
+// A damaged chunk of an unchanged file must make push read that file again.
+func TestPushRepairsDamage(t *testing.T) {
+	srv, do, _, root, st := practiceUI(t)
+	if out, code := pushTo(t, srv.URL, st, root); code != 0 || !strings.Contains(out, "read: 0 files") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	do("damage")
+	if r := do("verify"); result(r, "missing") != 1 {
+		t.Fatalf("verify: %v", r.Result)
+	}
+	out, code := pushTo(t, srv.URL, st, root)
+	if code != 0 || strings.Contains(out, "read: 0 files") || strings.Contains(out, "sent 0 B") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if r := do("verify"); result(r, "missing") != 0 {
+		t.Fatalf("after the push: %v", r.Result)
 	}
 }

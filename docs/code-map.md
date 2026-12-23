@@ -229,6 +229,15 @@ opened ([`store.Open`](../internal/store/store.go#L129)).
 | Trend charts | `lines` (app.js) | `trend.of` through `/api/trend`; `trend.watch` fills it |
 | Don't remind me | `POST /api/reminder` | `jobs.Manager.Mute` |
 
+## 3i. `doppel push`, the second time
+
+| # | Where | What happens |
+|---|---|---|
+| 1 | `push` → `client.changed` (cmd/doppel/push.go) | Find the newest snapshot of this folder, send names and dates |
+| 2 | `Server.compare` (internal/api/api.go) | `baseList.find` + `File.describes`, and `Use` on each chunk |
+| 3 | `client.sendFile` | Only for the files named in the answer |
+| 4 | `Server.createSnapshot` | `"same"` files take their chunks from the base |
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |

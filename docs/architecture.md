@@ -552,6 +552,23 @@ flowchart LR
 
 ---
 
+### Pushing a folder again
+
+[ADR 0027](decisions/0027-push-skips-unchanged.md).
+
+```mermaid
+sequenceDiagram
+    participant C as push
+    participant S as server
+    C->>S: compare: names, sizes, dates (no hashes)
+    Note over S: merge join with the last manifest,<br/>and is every chunk still here?
+    S-->>C: read files 5 and 812
+    C->>S: missing chunks of those two
+    C->>S: new snapshot: base, "same" for the rest
+    Note over S: checks metadata and chunks again
+    S-->>C: 201
+```
+
 ## 17. The life of a chunk
 
 [ADR 0022](decisions/0022-concurrent-gc.md).

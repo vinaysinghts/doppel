@@ -98,6 +98,7 @@ func (s *Server) Routes() []Route {
 		{"GET", st + "/snapshots", s.listSnapshots},
 		{"POST", st + "/snapshots", s.createSnapshot},
 		{"GET", st + "/snapshots/{snapshot}", s.getSnapshot},
+		{"POST", st + "/snapshots/{snapshot}/compare", s.compare},
 		{"GET", st + "/snapshots/{snapshot}/tree", s.tree},
 		{"GET", st + "/snapshots/{snapshot}/layout/{path...}", s.layout},
 		{"GET", st + "/snapshots/{snapshot}/files", s.listFiles},
@@ -423,6 +424,119 @@ type File struct {
 	CTimeNs int64    `json:"ctime_ns,omitempty"` // with inode: lets a later local
 	Inode   uint64   `json:"inode,omitempty"`    // backup see the file is unchanged
 	Chunks  []string `json:"chunks,omitempty"`
+	// Same, when creating a snapshot from a base: the base has this file, with
+	// the same metadata, so take its chunks from there.
+	Same bool `json:"same,omitempty"`
+}
+
+// fileList reads Files that must come sorted by path, and checks each.
+type fileList struct {
+	d    *json.Decoder
+	last string
+	n    int
+}
+
+func badRequest(format string, a ...any) error {
+	return fail(http.StatusBadRequest, "bad_request", format, a...)
+}
+
+// next returns io.EOF after the last file.
+func (l *fileList) next() (File, error) {
+	var f File
+	if err := l.d.Decode(&f); errors.Is(err, io.EOF) {
+		return f, io.EOF
+	} else if err != nil {
+		return f, badRequest("file %d: %v", l.n+1, err)
+	}
+	switch {
+	case !filepath.IsLocal(filepath.FromSlash(f.Path)) || path.Clean(f.Path) != f.Path || strings.ContainsRune(f.Path, 0):
+		return f, badRequest("%.200q is not a clean relative path", f.Path)
+	case l.n > 0 && f.Path <= l.last:
+		return f, badRequest("%.200q after %.200q: files must be sorted by path, without repeats", f.Path, l.last)
+	case f.Mode > 0o777 || f.Size < 0 || len(f.Chunks) > manifest.MaxChunks:
+		return f, badRequest("%.200q: mode, size or chunk count out of range", f.Path)
+	}
+	l.last = f.Path
+	l.n++
+	return f, nil
+}
+
+// baseList finds files in an older snapshot. Both lists are sorted, so they
+// are walked side by side once (a merge join), with one entry of each in
+// memory, however many files there are.
+type baseList struct {
+	mr  *manifest.Reader
+	cur manifest.Entry
+	end bool
+}
+
+func openBase(st *store.Store, snap snapshot.Snapshot) (*baseList, error) {
+	mr, err := snapshot.OpenManifest(st, snap)
+	return &baseList{mr: mr}, err
+}
+
+// find returns the file at path. Paths must be asked for in ascending order.
+func (b *baseList) find(path string) (e manifest.Entry, ok bool, err error) {
+	for !b.end && b.cur.Path < path {
+		b.cur, err = b.mr.Next()
+		if errors.Is(err, io.EOF) {
+			b.end = true
+		} else if err != nil {
+			return e, false, err
+		}
+	}
+	return b.cur, !b.end && b.cur.Path == path, nil
+}
+
+// describes reports whether f is the file that was backed up as e, as far as
+// metadata can tell. Changing a file's content changes at least one of these,
+// unless someone sets the clock back on purpose.
+func (f File) describes(e manifest.Entry) bool {
+	return f.Size == e.Size && f.MTimeNs == e.MTimeNs && f.CTimeNs == e.CTimeNs && f.Inode == e.Inode && fs.FileMode(f.Mode) == e.Mode.Perm()
+}
+
+// compare tells a client which of its files it has to read: all but those that
+// look as they did in this snapshot and whose chunks are all still here. The
+// answer names files by their place in the request, counted from 0.
+//
+// The client needn't remember anything between backups, so nothing on its side
+// can be out of date.
+func (s *Server) compare(w http.ResponseWriter, r *http.Request) {
+	s.with(w, r, func(dir string, st *store.Store) error {
+		snap, err := load(dir, r)
+		if err != nil {
+			return err
+		}
+		base, err := openBase(st, snap)
+		if err != nil {
+			return err
+		}
+		l := fileList{d: json.NewDecoder(r.Body)}
+		l.d.DisallowUnknownFields()
+		changed := []int{}
+		for {
+			f, err := l.next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			e, ok, err := base.find(f.Path)
+			if err != nil {
+				return err
+			}
+			ok = ok && f.describes(e)
+			for i := 0; ok && i < len(e.Chunks); i++ {
+				_, ok = st.Use(e.Chunks[i])
+			}
+			if !ok {
+				changed = append(changed, l.n-1)
+			}
+		}
+		reply(w, http.StatusOK, map[string]any{"files": l.n, "changed": changed})
+		return nil
+	})
 }
 
 // createSnapshot reads a stream of JSON values: first {"root": ...}, then one
@@ -436,14 +550,13 @@ type File struct {
 // taken back, and one that begins later waits for this request.
 func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 	s.with(w, r, func(dir string, st *store.Store) error {
-		bad := func(format string, a ...any) error {
-			return fail(http.StatusBadRequest, "bad_request", format, a...)
-		}
+		bad := badRequest
 		d := json.NewDecoder(r.Body)
 		d.DisallowUnknownFields()
 		var head struct {
 			Root     string `json:"root"`
 			Chunking string `json:"chunking"`
+			Base     string `json:"base"` // snapshot that files marked "same" are taken from
 		}
 		if err := d.Decode(&head); err != nil {
 			return bad("first value: %v", err)
@@ -451,30 +564,56 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 		if head.Root == "" {
 			return bad("root is empty")
 		}
+		var base *baseList
+		if head.Base != "" {
+			r.SetPathValue("snapshot", head.Base)
+			old, err := load(dir, r)
+			if err != nil {
+				return err
+			}
+			if base, err = openBase(st, old); err != nil {
+				return err
+			}
+		}
 		suffix := make([]byte, 2)
 		rand.Read(suffix)
 		now := time.Now()
 		snap := snapshot.Snapshot{ID: snapshot.NewID(now, hex.EncodeToString(suffix)), Time: now, Root: head.Root, Chunking: head.Chunking}
 		lost := map[string]bool{}
-		last := ""
+		l := fileList{d: d}
 		params := chunk.Params{Min: 4 << 10, Avg: 16 << 10, Max: 128 << 10} // as in ingest, so file lists dedupe too
 		err := snapshot.WriteManifest(st, params, &snap, func(add func(manifest.Entry) error) error {
 			for {
-				var f File
-				if err := d.Decode(&f); errors.Is(err, io.EOF) {
+				f, err := l.next()
+				if errors.Is(err, io.EOF) {
 					break
-				} else if err != nil {
-					return bad("file %d: %v", snap.Files+1, err)
 				}
-				switch {
-				case !filepath.IsLocal(filepath.FromSlash(f.Path)) || path.Clean(f.Path) != f.Path || strings.ContainsRune(f.Path, 0):
-					return bad("%.200q is not a clean relative path", f.Path)
-				case snap.Files > 0 && f.Path <= last:
-					return bad("%.200q after %.200q: files must be sorted by path, without repeats", f.Path, last)
-				case f.Mode > 0o777 || f.Size < 0 || len(f.Chunks) > manifest.MaxChunks:
-					return bad("%.200q: mode, size or chunk count out of range", f.Path)
+				if err != nil {
+					return err
 				}
-				last = f.Path
+				if f.Same {
+					if base == nil || len(f.Chunks) > 0 {
+						return bad("%.200q: \"same\" needs a base, and no chunks", f.Path)
+					}
+					e, ok, err := base.find(f.Path)
+					if err != nil {
+						return err
+					}
+					if !ok || !f.describes(e) {
+						return bad("%.200q is not the same in the base", f.Path)
+					}
+					for _, fp := range e.Chunks {
+						if _, ok := st.Use(fp); !ok {
+							lost[hex.EncodeToString(fp[:])] = true
+						}
+					}
+					if err := add(e); err != nil {
+						return err
+					}
+					snap.Files++
+					snap.Bytes += f.Size
+					continue
+				}
 				e := manifest.Entry{Path: f.Path, Mode: fs.FileMode(f.Mode), Size: f.Size, MTimeNs: f.MTimeNs,
 					CTimeNs: f.CTimeNs, Inode: f.Inode, Chunks: make([]segment.Fingerprint, len(f.Chunks))}
 				var sum int64

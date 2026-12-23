@@ -63,7 +63,7 @@ Second push: 5.4 s, 0 bytes of file data sent.
 ## Known limits
 - No login and no TLS, so the server still listens on this machine only. That
   has to come before real remote clients.
-- `push` reads every file every time; it doesn't skip unchanged ones yet.
+- ~~`push` reads every file every time~~: fixed in [ADR 0027](0027-push-skips-unchanged.md).
 - `push` builds the whole file list in memory before sending it.
 - Finding one file reads the snapshot's list from the start.
 - Repeating step 3 after a lost answer makes a second, identical snapshot.

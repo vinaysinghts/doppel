@@ -1763,6 +1763,124 @@
      }
     }
    }
+  },
+  "/v1/stores/{store}/snapshots/{snapshot}/compare": {
+   "post": {
+    "operationId": "compareFiles",
+    "summary": "Which of these files changed since a snapshot",
+    "description": "The body is a stream of File values without chunks, sorted by path (byte order). A file counts as changed if any metadata differs, if the snapshot doesn't have it, or if the store lost one of its chunks.",
+    "security": [
+     {
+      "clientHeader": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "snapshot",
+      "in": "path",
+      "required": true,
+      "description": "Snapshot ID",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/x-ndjson": {
+       "schema": {
+        "$ref": "#/components/schemas/File"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "files",
+          "changed"
+         ],
+         "properties": {
+          "files": {
+           "type": "integer",
+           "description": "Files in the request"
+          },
+          "changed": {
+           "type": "array",
+           "description": "Places in the request, counted from 0, of the files to read again",
+           "items": {
+            "type": "integer"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -1840,6 +1958,10 @@
      "chunking": {
       "type": "string",
       "description": "How the client cut chunks, for information"
+     },
+     "base": {
+      "type": "string",
+      "description": "ID of an older snapshot that files marked same are taken from. See the compare request"
      }
     }
    },
@@ -1881,6 +2003,10 @@
       "items": {
        "$ref": "#/components/schemas/SHA256"
       }
+     },
+     "same": {
+      "type": "boolean",
+      "description": "Only when creating a snapshot with a base: the base has this file with the same metadata. Take its chunks from there; leave chunks out"
      }
     }
    },
