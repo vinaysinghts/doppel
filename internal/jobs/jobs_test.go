@@ -119,20 +119,26 @@ func TestFailureIsNotCancellation(t *testing.T) {
 	}
 }
 
-func TestCancelQueuedAndRefuseGC(t *testing.T) {
+func TestCancelQueuedAndRefuseForget(t *testing.T) {
 	f := newFake()
 	m := newManager(t, t.TempDir(), f.run)
 	defer m.Close()
-	g := submit(t, m, Spec{Kind: GC, Store: "/a"})
-	q := submit(t, m, Spec{Kind: Verify, Store: "/a"})
+	g := submit(t, m, Spec{Kind: Forget, Store: "/a"})
 	<-f.started
+	for i := 0; i < maxPerStore-1; i++ {
+		submit(t, m, Spec{Kind: Forget, Store: "/a", Snapshot: fmt.Sprint(i)})
+		<-f.started
+	}
+	q := submit(t, m, Spec{Kind: Ingest, Store: "/a", Source: "/x"})
 	if err := m.Cancel(g); !errors.Is(err, ErrCantStop) {
-		t.Fatalf("Cancel of a running GC = %v", err)
+		t.Fatalf("Cancel of a running forget = %v", err)
 	}
 	if err := m.Cancel(q); err != nil {
 		t.Fatal(err)
 	}
-	f.end <- 0
+	for i := 0; i < maxPerStore; i++ {
+		f.end <- 0
+	}
 	waitStatus(t, m, g, Done)
 	waitStatus(t, m, q, Canceled)
 	if len(f.started) != 0 {
@@ -244,7 +250,10 @@ func TestWhichJobsRunTogether(t *testing.T) {
 		{"backup of a parent of it", in("/home"), to("/home/docs"), true},
 		{"similar name is not a parent", in("/home/doc"), to("/home/docs"), false},
 		{"two restores to one place", to("/out"), to("/out"), true},
-		{"gc and backup", gc, in("/docs"), true},
+		{"gc and backup", gc, in("/docs"), false},
+		{"gc and restore", gc, to("/out"), false},
+		{"two gcs", gc, gc, true},
+		{"gc and verify", gc, verify, true},
 		{"verify and backup", verify, in("/docs"), true},
 		{"gc on another store", Spec{Kind: GC, Store: "/other"}, in("/docs"), false},
 	} {
@@ -254,9 +263,10 @@ func TestWhichJobsRunTogether(t *testing.T) {
 	}
 }
 
-// Backups run side by side, but one that arrives after a waiting GC must queue
-// behind it: otherwise a steady stream of backups would keep GC out forever.
-func TestBackupsInParallelButNotPastAWaitingGC(t *testing.T) {
+// Backups run side by side, but one that arrives after a waiting verify must
+// queue behind it: otherwise a steady stream of backups would keep it out
+// forever.
+func TestBackupsInParallelButNotPastAWaitingVerify(t *testing.T) {
 	f := newFake()
 	m := newManager(t, t.TempDir(), f.run)
 	defer m.Close()
@@ -264,20 +274,20 @@ func TestBackupsInParallelButNotPastAWaitingGC(t *testing.T) {
 	a, b := submit(t, m, in("/a")), submit(t, m, in("/b"))
 	<-f.started
 	<-f.started // both running at once
-	gc := submit(t, m, Spec{Kind: GC, Store: "/s"})
+	check := submit(t, m, Spec{Kind: Verify, Store: "/s"})
 	late := submit(t, m, in("/late"))
 	waitStatus(t, m, late, Queued)
 	f.end <- 0
 	time.Sleep(20 * time.Millisecond)
-	waitStatus(t, m, gc, Queued) // one backup is still running
+	waitStatus(t, m, check, Queued) // one backup is still running
 	f.end <- 0
 	<-f.started
-	waitStatus(t, m, gc, Running)
+	waitStatus(t, m, check, Running)
 	waitStatus(t, m, late, Queued)
 	f.end <- 0
 	<-f.started
 	f.end <- 0
-	for _, id := range []string{a, b, gc, late} {
+	for _, id := range []string{a, b, check, late} {
 		waitStatus(t, m, id, Done)
 	}
 }

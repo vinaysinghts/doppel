@@ -215,7 +215,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `internal/units/units.go` | `units` | `Bytes` | Human-readable sizes |
 | `internal/segment/record.go` | `segment` | `Fingerprint`, `checksum`, `encode`, `decode` | Record framing with CRC32C (ADR 0009) |
 | `internal/segment/segment.go` | `segment` | `Location`, `Options`, `Recovery`, `Stats`, `Log`, `Open`, `recoverTail`, `startSegment`, `syncDir`, `Append`, `append`, `rotate`, `Sync`, `Put`, `syncTo`, `storeMax`, `Read`, `Scan`, `Close` | Append-only segment log, group commit, recovery |
-| `internal/index/index.go` | `index` | `Entry`, `Index`, `New`, `Get`, `Add`, `Len`, `Entries`, `Checkpoint`, `WriteCheckpoint`, `ReadCheckpoint`, `FromCheckpoint` | Fingerprint → Location map; atomic checkpoint file (ADR 0010) |
+| `internal/index/index.go` | `index` | `Entry`, `Index`, `New`, `Get`, `Add`, `Len`, `Entries`, `Checkpoint`, `WriteCheckpoint`, `ReadCheckpoint`, `FromCheckpoint` | Fingerprint → Location map; atomic checkpoint file (ADR 0010); GC flags: `Use`, `MarkPrunable`, `Claim`, `Unmark`, `Sweep` |
 | `internal/store/store.go` | `store` | `Options`, `OpenReport`, `Stats`, `Store`, `Fingerprint`, `Open`, `Batch`, `NewBatch`, `Add`, `Commit`, `Put`, `Get`, `Checkpoint`, `Close` | Dedupe on write: log + index, data before pointer |
 | `internal/store/gc.go` | `store` | `GCOptions`, `GCReport`, `GC`, `hook` | Sweep and crash-safe compaction (ADR 0014) |
 | `internal/store/lock_unix.go`, `lock_other.go` | `store` | `lockDir` | One process per store (`flock`) |
@@ -379,6 +379,11 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestVerifyFindsLostSegment` | cmd/doppel verify_test.go | a deleted segment file fails verify |
 | `TestCommandsRefuseMissingStore` | cmd/doppel verify_test.go | a mistyped path is an error, and no store is created |
 | `TestLocationHasNoPadding` | segment check_test.go | an index entry stays small |
+| `TestBackupThatLookedBeforeTheFlag` | store gc_concurrent_test.go | data is lost without GC's wait, and safe with it |
+| `TestLateBackupRescues`, `TestClaimedChunkIsStoredAgain` | store gc_concurrent_test.go | prunable chunks are reused, claimed ones stored again, also over crashes |
+| `TestUnfinishedBatchSurvivesGCAndCrash` | store gc_concurrent_test.go | records not indexed yet are not garbage, and not skipped by a checkpoint |
+| `TestUseAgainstClaim` | index flags_test.go | for every chunk exactly one side wins |
+| `TestEverythingAtOnce` | snapshot gc_stress_test.go | random backups, restores, forgets and GCs; every snapshot restores |
 | `TestSpecMatchesRoutes` | api_test.go | openapi.json and the server list the same operations |
 | `TestGCBetweenUploadAndSnapshot` | api_test.go | 409 names the deleted chunk; sending it again works |
 | `TestSnapshotRefusesBadLists` | api_test.go | escaping paths, wrong sizes, cut-off lists: refused, no snapshot left |

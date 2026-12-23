@@ -83,7 +83,9 @@ func WriteManifest(st *store.Store, p chunk.Params, s *Snapshot, entries func(ad
 }
 
 // OpenManifest returns a reader over the manifest stream, fetching and
-// verifying one chunk at a time.
+// verifying one chunk at a time. A caller that goes on to read the files' chunks
+// must call st.Use for them first: the snapshot may have been saved and
+// forgotten again during a garbage collection that is still running.
 func OpenManifest(st *store.Store, s Snapshot) (*manifest.Reader, error) {
 	fps := make([]segment.Fingerprint, len(s.Manifest))
 	for i, h := range s.Manifest {
@@ -92,6 +94,7 @@ func OpenManifest(st *store.Store, s Snapshot) (*manifest.Reader, error) {
 			return nil, fmt.Errorf("snapshot %s: bad manifest fingerprint %q", s.ID, h)
 		}
 		copy(fps[i][:], b)
+		st.Use(fps[i]) // the snapshot may be forgotten while we read it; if this is too late, reading fails
 	}
 	return manifest.NewReader(&chunkReader{st: st, fps: fps})
 }
@@ -175,6 +178,9 @@ func List(storeDir string) ([]Snapshot, error) {
 			continue // includes leftover .tmp files from a crashed Save
 		}
 		s, err := Load(storeDir, strings.TrimSuffix(e.Name(), ".json"))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // forgotten since we listed the folder
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -221,44 +227,71 @@ func Latest(storeDir, root string) (Snapshot, bool, error) {
 	return Snapshot{}, false, nil
 }
 
-// LiveSet is GC's mark phase: every fingerprint any snapshot needs, its
-// manifest chunks and every file chunk listed in it. If any snapshot can't be
-// read completely it fails: GC must never run on a partial mark, or it would
-// delete data a snapshot still needs.
-func LiveSet(st *store.Store, storeDir string) (map[segment.Fingerprint]struct{}, int, error) {
-	all, err := List(storeDir)
-	if err != nil {
-		return nil, 0, err
-	}
-	live := map[segment.Fingerprint]struct{}{}
-	for _, s := range all {
-		for _, h := range s.Manifest {
-			var fp segment.Fingerprint
-			if b, err := hex.DecodeString(h); err != nil || len(b) != len(fp) {
-				return nil, 0, fmt.Errorf("snapshot %s: bad manifest fingerprint %q", s.ID, h)
-			} else {
-				copy(fp[:], b)
+// NewMarker returns GC's view of the snapshots in storeDir (store.Marker):
+// every fingerprint they need, their manifest chunks and every file chunk
+// listed in them. The second call covers only snapshots saved since the first.
+// If any snapshot can't be read completely it fails: GC must never run on a
+// partial mark, or it would delete data a snapshot still needs.
+//
+// count is the number of snapshots seen so far.
+func NewMarker(st *store.Store, storeDir string) (mark store.Marker, count func() int) {
+	seen := map[string]bool{}
+	return func() (map[segment.Fingerprint]struct{}, error) {
+		all, err := List(storeDir)
+		if err != nil {
+			return nil, err
+		}
+		live := map[segment.Fingerprint]struct{}{}
+		for _, s := range all {
+			if seen[s.ID] {
+				continue
 			}
+			if err := addLive(st, s, live); err != nil {
+				if _, lerr := Load(storeDir, s.ID); errors.Is(lerr, fs.ErrNotExist) {
+					continue // forgotten while we were reading it
+				}
+				return nil, err
+			}
+			seen[s.ID] = true
+		}
+		return live, nil
+	}, func() int { return len(seen) }
+}
+
+// LiveSet returns every fingerprint any snapshot needs, and how many snapshots
+// there are.
+func LiveSet(st *store.Store, storeDir string) (map[segment.Fingerprint]struct{}, int, error) {
+	mark, count := NewMarker(st, storeDir)
+	live, err := mark()
+	return live, count(), err
+}
+
+func addLive(st *store.Store, s Snapshot, live map[segment.Fingerprint]struct{}) error {
+	for _, h := range s.Manifest {
+		var fp segment.Fingerprint
+		if b, err := hex.DecodeString(h); err != nil || len(b) != len(fp) {
+			return fmt.Errorf("snapshot %s: bad manifest fingerprint %q", s.ID, h)
+		} else {
+			copy(fp[:], b)
+		}
+		live[fp] = struct{}{}
+	}
+	mr, err := OpenManifest(st, s)
+	if err != nil {
+		return fmt.Errorf("snapshot %s: %w", s.ID, err)
+	}
+	for {
+		e, err := mr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("snapshot %s: %w (refusing to GC on an incomplete mark)", s.ID, err)
+		}
+		for _, fp := range e.Chunks {
 			live[fp] = struct{}{}
 		}
-		mr, err := OpenManifest(st, s)
-		if err != nil {
-			return nil, 0, fmt.Errorf("snapshot %s: %w", s.ID, err)
-		}
-		for {
-			e, err := mr.Next()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return nil, 0, fmt.Errorf("snapshot %s: %w (refusing to GC on an incomplete mark)", s.ID, err)
-			}
-			for _, fp := range e.Chunks {
-				live[fp] = struct{}{}
-			}
-		}
 	}
-	return live, len(all), nil
 }
 
 // Forget deletes snapshot files (not their data: GC does that).

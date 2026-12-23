@@ -17,6 +17,9 @@ it back closes it. The file lock stays as it was: it keeps *other processes*
 out. Commands in a terminal still open their own store.
 
 ### 2. Together or alone
+*Since [ADR 0022](0022-concurrent-gc.md), garbage collection runs beside the
+others; only verify runs alone.*
+
 Backups, restores and API requests use a store together. Garbage collection and
 verify get it alone: GC because it moves and deletes data, verify because a
 half-finished backup would look like garbage or missing chunks.
@@ -49,9 +52,6 @@ into the backup. Such pairs run one after the other, also across stores.
 Total throughput hardly changes, as expected: one job already used every core.
 
 ## Known limits
-- GC still stops all other work on its store. Planned: mark chunks as
-  prunable, then claimed, so that backups can go on during a GC and rescue a
-  chunk that is not claimed yet.
 - The checkpoint is written when the last user leaves. With jobs overlapping
   for hours, a crash means replaying more of the log (slower, never wrong).
 - A single huge file is still one worker's work.

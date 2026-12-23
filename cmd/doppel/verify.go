@@ -64,6 +64,11 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	defer s.Close()
 	start := time.Now()
 
+	// What the snapshots need. An unreadable one is lost, however good its
+	// chunks are; go on, and report it with the rest.
+	live, nsnap, liveErr := snapshot.LiveSet(s.Store, *dir)
+	marked := time.Since(start)
+
 	// 1. Every record is intact: its checksum, and a fresh hash of its data.
 	// The checksum alone would miss a chunk stored under the wrong name.
 	segs, err := s.Segments()
@@ -89,8 +94,9 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				}
 				c.offsets = append(c.offsets, loc.Offset)
 				c.bytes += int64(loc.Length)
-				if cur, ok := s.Lookup(fp); !ok || cur != loc {
-					c.garbage++ // unreferenced or an orphan copy: GC's job, not damage
+				_, needed := live[fp]
+				if cur, ok := s.Lookup(fp); !needed || !ok || cur != loc {
+					c.garbage++ // no snapshot uses it, or a second copy: GC's job, not damage
 					c.garbageBytes += int64(loc.Length)
 				}
 				return nil
@@ -126,20 +132,18 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if bad > maxShown {
 		fmt.Fprintf(stdout, "... and %d more bad records\n", bad-maxShown)
 	}
-	took := time.Since(start)
+	took := time.Since(start) - marked
 	logger.Info("records checked", "segments", len(segs), "records", records, "bytes", allBytes, "bad", bad,
 		"workers", pool.Size(*workers), "took", took.Round(time.Millisecond))
 	fmt.Fprintf(stdout, "read %s in %s (%s/s), %d workers\n", units.Bytes(allBytes), took.Round(time.Millisecond),
 		units.Bytes(int64(float64(allBytes)/max(took.Seconds(), 1e-9))), pool.Size(*workers))
 
-	// 2. Every snapshot is restorable: its manifest reads back and every chunk
-	// it lists is indexed at a record found intact above.
-	live, nsnap, err := snapshot.LiveSet(s.Store, *dir)
-	if err != nil {
-		// A snapshot whose file list can't be read is lost, however good the
-		// chunks are. Count it, so that the damage alert fires.
-		fmt.Fprintf(stdout, "BAD snapshot: %v\n", err)
-		logger.Error("verify finished", "records", records, "bad", bad+1, "missing", 0, "garbage", garbage, "err", err)
+	// 2. Every snapshot is restorable: its file list read back above, and every
+	// chunk in it is indexed at a record that was found intact.
+	if liveErr != nil {
+		// Count it, so that the damage alert fires.
+		fmt.Fprintf(stdout, "BAD snapshot: %v\n", liveErr)
+		logger.Error("verify finished", "records", records, "bad", bad+1, "missing", 0, "garbage", garbage, "err", liveErr)
 		return 1
 	}
 	var missing int

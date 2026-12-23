@@ -106,7 +106,7 @@ function outcome(r) {
   return "Done";
 }
 function phase(r) {
-  if (r.spec.kind === "gc") return r.phase === "checkpoint written" ? "Deleting old segments" : "Looking for unused chunks";
+  if (r.spec.kind === "gc") return { "gc waiting": "Waiting for jobs that started earlier", "gc compacting": "Moving chunks that are in use", "checkpoint written": "Deleting old segments" }[r.phase] || "Looking for unused chunks";
   if (r.spec.kind === "verify") return "Checking every chunk";
   if (r.spec.kind === "restore") return r.phase === "restore started" ? "Writing files" : "Reading the snapshot";
   return { "ingest started": "Opening the store", "index ready": "Scanning folders", "previous snapshot loaded": "Scanning folders",
@@ -209,7 +209,7 @@ function renderDock() {
   d.run = r;
   const set = (el, t) => { if (el.textContent !== t) el.textContent = t; };
   const show = (el, on) => { el.style.visibility = on ? "" : "hidden"; }; // keeps its space
-  show(d.details, !!r); show(d.stop, r && active(r) && r.spec.kind !== "gc" && r.spec.kind !== "forget");
+  show(d.details, !!r); show(d.stop, r && active(r) && r.spec.kind !== "forget");
   if (!r) { set(d.name, "No jobs yet"); set(d.step, "Backups, restores and checks show their progress here."); show(d.more, false); show(d.track, false); return; }
   if (d.status !== r.id + r.status) { d.status = r.id + r.status; d.icon.replaceChildren(mark(r.status)); }
   set(d.name, heading(r));
@@ -463,7 +463,7 @@ function chart(r) {
     h("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", role: "img", "aria-label": `Peak ${bytes(max)} per second` }, h("path", { d: area(1), style: "fill:var(--dup);opacity:.85" }), ingest && h("path", { d: area(2), style: "fill:var(--new)" })),
     h("p", { class: "soft" }, ingest && h("span", { class: "key", style: "--c:var(--dup)" }, "Read"), ingest && "\u2002 ", ingest && h("span", { class: "key", style: "--c:var(--new)" }, "New data written"), ingest && "\u2002 ", `Peak ${bytes(max)} per second`));
 }
-const spans = new Set(["took", "open_store", "load_previous", "walk", "read_files", "write_snapshot", "checkpoint", "snapshot_check", "barrier_wait", "gc_pause_total", "open", "read", "hash", "fsync"]);
+const spans = new Set(["took", "open_store", "load_previous", "walk", "read_files", "write_snapshot", "checkpoint", "snapshot_check", "waited", "barrier_wait", "gc_pause_total", "open", "read", "hash", "fsync"]);
 function termLine(l) {
   if (!l.log) return h("span", {}, l.text + "\n");
   let f; try { f = JSON.parse(l.text); } catch { return h("span", {}, l.text + "\n"); }

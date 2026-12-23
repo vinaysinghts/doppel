@@ -1,5 +1,7 @@
 # 0014: Mark-and-sweep GC with crash-safe compaction; one process per store
 
+*The stop-the-world pass is replaced by [ADR 0022](0022-concurrent-gc.md).*
+
 **Status:** accepted (`internal/store/gc.go`, `snapshot.LiveSet`, `doppel forget/gc`)
 
 ## Problem

@@ -82,21 +82,19 @@ func gc(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	defer stopProf()
 
-	s, err := openExisting(ctx, *dir, shared.Alone, logger, stdout)
+	s, err := openExisting(ctx, *dir, shared.Collect, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
 	}
 	defer s.Close()
 
-	t0 := time.Now()
-	live, nsnap, err := snapshot.LiveSet(s.Store, *dir)
-	if err != nil {
-		fmt.Fprintf(stderr, "doppel: mark failed, nothing deleted: %v\n", err)
-		return 1
+	mark, snapshotsSeen := snapshot.NewMarker(s.Store, *dir)
+	rep, err := s.GC(ctx, mark, store.GCOptions{MinGarbage: *minGarbage, DryRun: *dry, Logger: logger})
+	if ctx.Err() != nil && err != nil {
+		fmt.Fprintln(stderr, "doppel: interrupted; nothing was deleted")
+		return 130
 	}
-	mark := time.Since(t0)
-	rep, err := s.GC(live, store.GCOptions{MinGarbage: *minGarbage, DryRun: *dry, Logger: logger})
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: gc: %v\n", err)
 		return 1
@@ -110,7 +108,13 @@ func gc(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if total > 0 {
 		pct = 100 * float64(rep.GarbageBytes) / float64(total)
 	}
-	fmt.Fprintf(stdout, "mark: %d snapshots reference %d chunks (%s)\n", nsnap, rep.LiveChunks, mark.Round(time.Millisecond))
+	fmt.Fprintf(stdout, "mark: %d snapshots use %d chunks; %d others are prunable\n", snapshotsSeen(), rep.LiveChunks, rep.Flagged)
+	if rep.Waited > 0 {
+		fmt.Fprintf(stdout, "waited %s for jobs that were already running\n", rep.Waited.Round(time.Millisecond))
+	}
+	if rep.Rescued > 0 {
+		fmt.Fprintf(stdout, "%d flagged chunks turned out to be in use by backups that ran meanwhile\n", rep.Rescued)
+	}
 	fmt.Fprintf(stdout, "segments: %d, %s live, %s garbage (%.1f%%)\n",
 		rep.Segments, units.Bytes(rep.LiveBytes), units.Bytes(rep.GarbageBytes), pct)
 	fmt.Fprintf(stdout, "compacted %d segments: copied %s live, %s %s\n",
@@ -118,10 +122,10 @@ func gc(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if left := rep.GarbageBytes - (rep.FreedBytes - rep.CopiedBytes); left > 0 {
 		fmt.Fprintf(stdout, "left in place: %s, in segments under the %.0f%% -min-garbage threshold\n", units.Bytes(left), 100**minGarbage)
 	}
-	fmt.Fprintf(stdout, "index entries dropped (no snapshot uses them): %d\n", rep.IndexDropped)
+	fmt.Fprintf(stdout, "chunks deleted: %d\n", rep.IndexDropped)
 	if rep.MissingChunks > 0 {
 		fmt.Fprintf(stdout, "WARNING: snapshots reference %d chunks the store doesn't have; run doppel verify\n", rep.MissingChunks)
 	}
-	fmt.Fprintf(stdout, "took %s\n", (mark + rep.Took).Round(time.Millisecond))
+	fmt.Fprintf(stdout, "took %s\n", rep.Took.Round(time.Millisecond))
 	return 0
 }

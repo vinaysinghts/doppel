@@ -66,7 +66,7 @@ func unchanged(st *store.Store, f scan.File, prev manifest.Entry) bool {
 		return false
 	}
 	for _, fp := range prev.Chunks {
-		if _, ok := st.Lookup(fp); !ok {
+		if _, ok := st.Use(fp); !ok {
 			return false
 		}
 	}

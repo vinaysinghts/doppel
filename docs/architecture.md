@@ -535,6 +535,40 @@ flowchart LR
 
 ---
 
+## 17. The life of a chunk
+
+[ADR 0022](decisions/0022-concurrent-gc.md).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Live: stored
+    Live --> Prunable: GC, no snapshot uses it (flag 1)
+    Prunable --> Live: a backup needs it, or its segment is kept
+    Prunable --> Claimed: GC, after waiting for earlier jobs (flags 1+2)
+    Claimed --> [*]: segment rewritten and deleted
+    Claimed --> Live: GC canceled or crashed
+    note right of Claimed
+        A backup that needs it now
+        stores a new copy.
+    end note
+```
+
+```mermaid
+sequenceDiagram
+    participant A as backup A (running)
+    participant G as GC
+    participant B as backup B (later)
+    A->>A: finds chunk X, unflagged
+    G->>G: mark: flag all unused chunks, X too
+    Note over G: wait for A, not for B
+    B->>B: finds chunk Y flagged, takes it back
+    A->>G: snapshot saved, uses X
+    G->>G: re-check: X is live again
+    G->>G: claim the rest, copy live data, delete segments
+```
+
+---
+
 ## Open questions (shown nowhere above yet)
 
 - **APFS clones and reflinks** appear as duplicates but share blocks, so deleting one may free little. (Hardlinks: solved in week 2, [ADR 0003](decisions/0003-exclude-hardlinks.md).)

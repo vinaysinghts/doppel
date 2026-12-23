@@ -44,7 +44,8 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
   `doppel push` uses it to back up a folder through a server, sending only
   chunks the store lacks
   ([ADR 0021](docs/decisions/0021-rest-api.md)). Several backups can run into
-  one store at once ([ADR 0020](docs/decisions/0020-parallel-jobs.md)).
+  one store at once ([ADR 0020](docs/decisions/0020-parallel-jobs.md)), also while
+  garbage is collected ([ADR 0022](docs/decisions/0022-concurrent-gc.md)).
 - `cmd/triage` searches past incidents and runbooks, and measures search
   quality on an eval set: the retrieval half of the AI failure-triage
   assistant ([ADR 0008](docs/decisions/0008-triage-assistant-retrieval.md)).

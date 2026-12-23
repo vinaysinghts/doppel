@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -21,6 +22,17 @@ func gcStore(t *testing.T) (string, *Store, map[segment.Fingerprint]struct{}) {
 		live[Fingerprint(chunk(i))] = struct{}{}
 	}
 	return dir, s, live
+}
+
+var bg = context.Background()
+
+// once is a Marker for a store whose snapshots don't change during the GC.
+func once(live map[segment.Fingerprint]struct{}) Marker {
+	return func() (map[segment.Fingerprint]struct{}, error) {
+		out := live
+		live = nil
+		return out, nil
+	}
 }
 
 func checkLive(t *testing.T, s *Store) {
@@ -47,7 +59,7 @@ func logBytes(t *testing.T, dir string) int64 {
 func TestGCRemovesUnreferencedKeepsLive(t *testing.T) {
 	dir, s, live := gcStore(t)
 	before := logBytes(t, dir)
-	rep, err := s.GC(live, GCOptions{})
+	rep, err := s.GC(bg, once(live), GCOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +92,7 @@ func TestGCDryRunChangesNothing(t *testing.T) {
 	dir, s, live := gcStore(t)
 	defer s.Close()
 	before := logBytes(t, dir)
-	rep, err := s.GC(live, GCOptions{DryRun: true})
+	rep, err := s.GC(bg, once(live), GCOptions{DryRun: true})
 	if err != nil || rep.GarbageBytes == 0 || rep.FreedBytes == 0 {
 		t.Fatalf("dry run %+v, %v", rep, err)
 	}
@@ -96,7 +108,7 @@ func TestGCRespectsMinGarbage(t *testing.T) {
 	for i := 1; i < 200; i++ { // only chunk 0 is garbage
 		all[Fingerprint(chunk(i))] = struct{}{}
 	}
-	rep, err := s.GC(all, GCOptions{MinGarbage: 0.5})
+	rep, err := s.GC(bg, once(all), GCOptions{MinGarbage: 0.5})
 	if err != nil || rep.Compacted != 0 || rep.CopiedBytes != 0 {
 		t.Fatalf("a segment that's mostly live was compacted: %+v, %v", rep, err)
 	}
@@ -116,7 +128,7 @@ func TestGCCollectsOrphans(t *testing.T) {
 	// seal the segment holding them by filling a new one
 	putN(t, s, 1000, 1100)
 	live := map[segment.Fingerprint]struct{}{Fingerprint([]byte("raced")): {}}
-	if _, err := s.GC(live, GCOptions{}); err != nil {
+	if _, err := s.GC(bg, once(live), GCOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	copies := 0
@@ -137,7 +149,7 @@ func TestGCCollectsOrphans(t *testing.T) {
 // Crash after every GC step: reopening must find every live chunk, and a
 // second GC must finish the job.
 func TestGCCrashAtEveryStep(t *testing.T) {
-	for _, step := range []string{"copied", "repointed", "checkpointed"} {
+	for _, step := range []string{"flagged", "waited", "claimed", "copied", "repointed", "checkpointed"} {
 		t.Run(step, func(t *testing.T) {
 			dir, s, live := gcStore(t)
 			boom := errors.New("crash at " + step)
@@ -147,7 +159,7 @@ func TestGCCrashAtEveryStep(t *testing.T) {
 				}
 				return nil
 			}
-			_, err := s.GC(live, GCOptions{})
+			_, err := s.GC(bg, once(live), GCOptions{})
 			gcHook = nil
 			if !errors.Is(err, boom) {
 				t.Fatalf("GC = %v, want the injected crash", err)
@@ -157,7 +169,7 @@ func TestGCCrashAtEveryStep(t *testing.T) {
 			s, rep := mustOpen(t, dir)
 			checkLive(t, s)
 			t.Logf("reopened: checkpoint %s, replayed %d", rep.Checkpoint, rep.Replayed)
-			if _, err := s.GC(live, GCOptions{}); err != nil {
+			if _, err := s.GC(bg, once(live), GCOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			checkLive(t, s)
@@ -175,7 +187,7 @@ func TestGCCrashAtEveryStep(t *testing.T) {
 func TestGCWritesOnlyWhenNeeded(t *testing.T) {
 	dir, s, live := gcStore(t)
 	ckpt := filepath.Join(dir, ckptName)
-	if _, err := s.GC(live, GCOptions{}); err != nil {
+	if _, err := s.GC(bg, once(live), GCOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	afterGC, err := os.Stat(ckpt)
@@ -191,7 +203,7 @@ func TestGCWritesOnlyWhenNeeded(t *testing.T) {
 
 	s, _ = mustOpen(t, dir)
 	before, _ := s.log.Segments()
-	rep, err := s.GC(live, GCOptions{MinGarbage: 0.2})
+	rep, err := s.GC(bg, once(live), GCOptions{MinGarbage: 0.2})
 	if err != nil || rep.Compacted != 0 {
 		t.Fatalf("second GC: %+v, %v", rep, err)
 	}
@@ -204,4 +216,17 @@ func TestGCWritesOnlyWhenNeeded(t *testing.T) {
 	s, _ = mustOpen(t, dir)
 	defer s.Close()
 	checkLive(t, s)
+}
+
+func flipByte(t *testing.T, dir, seg string, at int64) {
+	t.Helper()
+	p := filepath.Join(dir, logDir, seg)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[at] ^= 1
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
 }

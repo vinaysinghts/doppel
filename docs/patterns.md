@@ -597,6 +597,28 @@ changes a pattern.
 
 ---
 
+## Garbage collection patterns
+
+### Two-phase delete
+- **Where:** `index.Prunable`, then `index.Claimed`.
+- **Why:** the first phase can be undone by anyone who needs the chunk, so GC
+  doesn't have to stop the others while it decides.
+
+### Epoch wait (grace period)
+- **Where:** `Store.Begin`, `Store.running`, step 2 of `Store.GC`.
+- **Why:** only users that began before the flags were set can hold unseen
+  references. Waiting for exactly those is enough, and always ends.
+
+### Compare and swap
+- **Where:** `Index.Use`, `Claim`, `Replace`, `Sweep`.
+- **Why:** each changes an entry only if it still is what the caller saw.
+
+### Packed flags (bitmask)
+- **Where:** `index.with`, `flagsOf`, `bare`.
+- **Why:** one read gives location and state together, at no extra memory.
+
+---
+
 ## Safety patterns
 
 ### Fail closed

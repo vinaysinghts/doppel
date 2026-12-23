@@ -3,8 +3,8 @@
 //
 // A store can be opened by one process at a time, and only once in it. The
 // server runs several backups and API requests at the same time, so they
-// borrow one open store instead of opening their own. Work that moves or
-// judges data (garbage collection, verify) borrows it alone.
+// borrow one open store instead of opening their own. Garbage collection runs
+// beside them (ADR 0022); verify borrows the store alone.
 package shared
 
 import (
@@ -47,14 +47,6 @@ func New(open func(dir string) (*store.Store, store.OpenReport, error)) *Stores 
 	return &Stores{open: open, slots: make(chan struct{}, runtime.NumCPU()), entries: map[string]*entry{}}
 }
 
-// Mode says who may use the store at the same time.
-type Mode bool
-
-const (
-	Together Mode = false // with other Together users: backups, restores, API requests
-	Alone    Mode = true  // garbage collection, verify
-)
-
 // Handle is a borrowed store. Release it exactly once.
 type Handle struct {
 	Store *store.Store
@@ -90,7 +82,7 @@ func (s *Stores) Borrow(ctx context.Context, dir string, mode Mode, linger time.
 	}
 	s.mu.Unlock()
 
-	if err := e.lock.lock(ctx, bool(mode)); err != nil {
+	if err := e.lock.lock(ctx, mode); err != nil {
 		s.leave(e, 0)
 		return nil, err
 	}
@@ -100,7 +92,7 @@ func (s *Stores) Borrow(ctx context.Context, dir string, mode Mode, linger time.
 		st, rep, err := s.open(dir)
 		if err != nil {
 			e.openMu.Unlock()
-			e.lock.unlock(bool(mode))
+			e.lock.unlock(mode)
 			s.leave(e, 0)
 			return nil, err
 		}
@@ -108,8 +100,13 @@ func (s *Stores) Borrow(ctx context.Context, dir string, mode Mode, linger time.
 	}
 	h.Store = e.st
 	e.openMu.Unlock()
+	end := func() {}
+	if mode == Together {
+		end = h.Store.Begin() // GC waits for us if we were here first
+	}
 	h.release = func() error {
-		e.lock.unlock(bool(mode))
+		end()
+		e.lock.unlock(mode)
 		return s.leave(e, linger)
 	}
 	return h, nil

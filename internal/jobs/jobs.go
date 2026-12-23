@@ -192,7 +192,7 @@ var (
 	ErrNotFound  = errors.New("no such job")
 	ErrDuplicate = errors.New("the same job is already queued or running")
 	ErrClosing   = errors.New("the server is shutting down")
-	ErrCantStop  = errors.New("garbage collection can't be stopped halfway; it will finish on its own")
+	ErrCantStop  = errors.New("this job can't be stopped halfway; it will finish on its own")
 	ErrFinished  = errors.New("the job has already finished")
 )
 
@@ -386,11 +386,19 @@ func (m *Manager) Submit(s Spec) (Run, error) {
 // anyway (package shared), but each backup also holds its file list in memory.
 const maxPerStore = 4
 
+// weight is a job's share of maxPerStore. A GC may wait a long time for a
+// backup, and must not keep others out while it does.
+func (s Spec) weight() int {
+	if s.Kind == GC {
+		return 0
+	}
+	return 1
+}
+
 // conflict reports whether two jobs must not overlap.
 func conflict(a, b Spec) bool {
-	alone := func(s Spec) bool { return s.Kind == GC || s.Kind == Verify }
-	if a.Store == b.Store && (alone(a) || alone(b)) {
-		return true
+	if a.Store == b.Store && (a.Kind == Verify || b.Kind == Verify || (a.Kind == GC && b.Kind == GC)) {
+		return true // verify runs alone, and one GC at a time
 	}
 	// A restore changes files: don't let a backup read them, or another
 	// restore write them, at the same time.
@@ -414,7 +422,7 @@ func within(p, dir string) bool {
 
 // dispatch starts every queued job that can run beside the running ones. It
 // also has to wait for conflicting jobs queued before it: otherwise new
-// backups could keep passing a waiting garbage collection forever. Called with
+// backups could keep passing a waiting verify forever. Called with
 // mu held.
 func (m *Manager) dispatch() {
 	if m.closing {
@@ -425,19 +433,19 @@ func (m *Manager) dispatch() {
 	for _, r := range m.runs {
 		if r.Status == Running {
 			ahead = append(ahead, r)
-			perStore[r.Spec.Store]++
+			perStore[r.Spec.Store] += r.Spec.weight()
 		}
 	}
 	for _, r := range m.runs {
 		if r.Status != Queued {
 			continue
 		}
-		wait := perStore[r.Spec.Store] >= maxPerStore
+		wait := r.Spec.weight() > 0 && perStore[r.Spec.Store] >= maxPerStore
 		for _, a := range ahead {
 			wait = wait || conflict(a.Spec, r.Spec)
 		}
 		ahead = append(ahead, r)
-		perStore[r.Spec.Store]++
+		perStore[r.Spec.Store] += r.Spec.weight()
 		if wait {
 			continue
 		}
@@ -553,7 +561,7 @@ func (m *Manager) line(r *Run, l Line) {
 				}
 				r.Result = f
 			case "ingest started", "index ready", "previous snapshot loaded", "walk done", "files read",
-				"snapshot saved", "restore started", "checkpoint written":
+				"snapshot saved", "restore started", "checkpoint written", "gc waiting", "gc compacting":
 				r.Phase = msg
 				m.publish("run", r.summary())
 			}
@@ -584,7 +592,7 @@ func (m *Manager) Cancel(id string) error {
 		return nil
 	case r.Status != Running:
 		return ErrFinished
-	case r.Spec.Kind == GC || r.Spec.Kind == Forget:
+	case r.Spec.Kind == Forget:
 		return ErrCantStop
 	}
 	r.canceled = true

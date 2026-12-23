@@ -158,8 +158,8 @@ func (s *Server) dir(r *http.Request) (string, error) {
 	return "", fail(http.StatusNotFound, "no_store", "no store %q; GET /v1/stores lists them", id)
 }
 
-// with runs fn on the request's store, which no garbage collection can touch
-// until fn returns.
+// with runs fn on the request's store. No chunk that fn finds with Use is
+// garbage collected before fn returns.
 func (s *Server) with(w http.ResponseWriter, r *http.Request, fn func(dir string, st *store.Store) error) {
 	dir, err := s.dir(r)
 	if err == nil {
@@ -250,7 +250,7 @@ func (s *Server) missing(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return err
 			}
-			if _, ok := st.Lookup(fp); !ok {
+			if _, ok := st.Use(fp); !ok {
 				out = append(out, c)
 			}
 		}
@@ -421,9 +421,9 @@ type File struct {
 // It is the commit point, and it trusts nothing: every chunk must be in the
 // store. A garbage collection between the uploads and this call may have
 // removed some, because nothing referred to them yet. Then the answer is 409
-// with the missing ones; the client sends them again and retries. While this
-// runs, garbage collection waits, and once the snapshot is saved its chunks
-// are in use.
+// with the missing ones; the client sends them again and retries. Chunks found
+// here are safe: a garbage collection that began earlier sees that they were
+// taken back, and one that begins later waits for this request.
 func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 	s.with(w, r, func(dir string, st *store.Store) error {
 		bad := func(format string, a ...any) error {
@@ -474,7 +474,7 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 					if err != nil {
 						return err
 					}
-					loc, ok := st.Lookup(fp)
+					loc, ok := st.Use(fp)
 					if !ok {
 						lost[c], whole = true, false
 					}
@@ -635,7 +635,7 @@ func newFileReader(st *store.Store, e manifest.Entry) (*fileReader, error) {
 	f := &fileReader{st: st, chunks: e.Chunks, cur: -1}
 	var end int64
 	for _, fp := range e.Chunks {
-		loc, ok := st.Lookup(fp)
+		loc, ok := st.Use(fp) // keeps it while we send, even if the snapshot is forgotten
 		if !ok {
 			return nil, fmt.Errorf("chunk %x of %q is missing from the store", fp[:6], e.Path)
 		}

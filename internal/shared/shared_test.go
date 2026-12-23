@@ -76,41 +76,58 @@ func TestLinger(t *testing.T) {
 func TestLockIsFairAndCancelable(t *testing.T) {
 	var l queueLock
 	bg := context.Background()
-	l.lock(bg, false)
+	l.lock(bg, Together)
 	var order []string
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	start := func(name string, excl bool) {
+	start := func(name string, m Mode) {
 		wg.Add(1)
 		n := func() int { l.mu.Lock(); defer l.mu.Unlock(); return len(l.queue) }
 		before := n()
 		go func() {
 			defer wg.Done()
-			l.lock(bg, excl)
+			l.lock(bg, m)
 			mu.Lock()
 			order = append(order, name)
 			mu.Unlock()
-			l.unlock(excl)
+			l.unlock(m)
 		}()
 		for n() == before {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	start("gc", true)
-	start("backup", false) // could share with the holder, but must not pass gc
+	start("verify", Alone)
+	start("backup", Together) // could share with the holder, but must not pass verify
 
 	ctx, cancel := context.WithTimeout(bg, 10*time.Millisecond)
 	defer cancel()
-	if err := l.lock(ctx, true); !errors.Is(err, context.DeadlineExceeded) {
+	if err := l.lock(ctx, Alone); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("gave up with %v", err)
 	}
-	l.unlock(false)
+	l.unlock(Together)
 	wg.Wait()
-	if len(order) != 2 || order[0] != "gc" {
+	if len(order) != 2 || order[0] != "verify" {
 		t.Fatalf("order %v", order)
 	}
-	if err := l.lock(bg, true); err != nil || l.readers != 0 {
+	if err := l.lock(bg, Alone); err != nil || l.held != [3]int{Alone: 1} {
 		t.Fatal("lock left in a bad state")
+	}
+}
+
+func TestWhoMayShare(t *testing.T) {
+	for _, c := range []struct {
+		held, want Mode
+		ok         bool
+	}{
+		{Together, Together, true}, {Together, Collect, true}, {Collect, Together, true},
+		{Collect, Collect, false}, {Together, Alone, false}, {Collect, Alone, false},
+		{Alone, Together, false}, {Alone, Collect, false}, {Alone, Alone, false},
+	} {
+		var l queueLock
+		l.take(c.held)
+		if l.free(c.want) != c.ok {
+			t.Errorf("mode %d beside %d: want %v", c.want, c.held, c.ok)
+		}
 	}
 }
 
@@ -124,7 +141,10 @@ func TestBorrowReleaseRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 30; i++ {
-				mode := Mode(g == 0 && i%5 == 0)
+				mode := Together
+				if g == 0 {
+					mode = Mode(i % 3)
+				}
 				h, err := s.Borrow(context.Background(), dir, mode, time.Duration(i%3)*time.Millisecond)
 				if err != nil {
 					t.Error(err)

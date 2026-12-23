@@ -259,7 +259,7 @@ func TestForgetAndGC(t *testing.T) {
 		t.Fatalf("dry run:\n%s", dry)
 	}
 	out := doppel(t, "gc", "-store", st, "-min-garbage", "0", "-log-level", "error")
-	if !strings.Contains(out, "index entries dropped") || strings.Contains(out, "WARNING") {
+	if !strings.Contains(out, "chunks deleted") || strings.Contains(out, "WARNING") {
 		t.Fatalf("gc:\n%s", out)
 	}
 	dest := filepath.Join(t.TempDir(), "r")

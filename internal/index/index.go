@@ -29,10 +29,47 @@ type Entry struct {
 	Loc segment.Location
 }
 
+// Flags say how far garbage collection has got with a chunk (ADR 0022). Each
+// is one bit, so a value is the sum of the flags set in it. 4, 8 and 16 are
+// free for later.
+type Flags uint8
+
+const (
+	// Prunable: no snapshot used the chunk when GC looked. A backup that
+	// needs it clears the flag (Use).
+	Prunable Flags = 1
+	// Claimed: GC is deleting the chunk. Always together with Prunable. To
+	// everyone but GC the chunk no longer exists.
+	Claimed Flags = 2
+
+	sweep = Prunable | Claimed // 3: may be deleted
+)
+
+// The flags live in the top bits of the entry's length: a record is at most
+// 2^26 bytes (segment.MaxRecord), which needs 27 bits. So they cost no memory,
+// and they change under the same lock as the location. They are never saved: a
+// crash forgets them, and every chunk is live again.
+const (
+	lengthBits = 27
+	lengthMask = 1<<lengthBits - 1
+)
+
+func flagsOf(loc segment.Location) Flags { return Flags(loc.Length >> lengthBits) }
+
+func bare(loc segment.Location) segment.Location {
+	loc.Length &= lengthMask
+	return loc
+}
+
+func with(loc segment.Location, f Flags) segment.Location {
+	loc.Length = loc.Length&lengthMask | uint32(f)<<lengthBits
+	return loc
+}
+
 // Index is a concurrent fingerprint → location map.
 type Index struct {
 	mu sync.RWMutex
-	m  map[segment.Fingerprint]segment.Location
+	m  map[segment.Fingerprint]segment.Location // Length also holds Flags
 }
 
 // New returns an empty index sized for about n entries.
@@ -40,32 +77,50 @@ func New(n int) *Index {
 	return &Index{m: make(map[segment.Fingerprint]segment.Location, n)}
 }
 
-// Get returns where fp is stored.
+// Get returns where fp is stored, for reading it. To let new data refer to the
+// chunk, call Use: a chunk found by Get may be about to go.
 func (ix *Index) Get(fp segment.Fingerprint) (segment.Location, bool) {
 	ix.mu.RLock()
 	loc, ok := ix.m[fp]
 	ix.mu.RUnlock()
-	return loc, ok
+	if !ok || flagsOf(loc)&Claimed != 0 {
+		return segment.Location{}, false
+	}
+	return bare(loc), true
+}
+
+// Use is Get for a caller that will refer to the chunk. It rescues a prunable
+// chunk by clearing the flag. A claimed one is reported as absent, so the
+// caller stores a new copy.
+func (ix *Index) Use(fp segment.Fingerprint) (segment.Location, bool) {
+	ix.mu.RLock()
+	loc, ok := ix.m[fp]
+	ix.mu.RUnlock()
+	if !ok || flagsOf(loc) == 0 {
+		return loc, ok // nearly always
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	loc, ok = ix.m[fp] // it may have changed between the two locks
+	if !ok || flagsOf(loc)&Claimed != 0 {
+		return segment.Location{}, false
+	}
+	loc = bare(loc)
+	ix.m[fp] = loc
+	return loc, true
 }
 
 // Add records fp at loc unless fp is already present. It returns false if it
 // was: the existing location wins, so the first copy written stays the live one
-// and later copies are orphans for GC.
+// and later copies are orphans for GC. A claimed entry counts as absent.
 func (ix *Index) Add(fp segment.Fingerprint, loc segment.Location) bool {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	if _, ok := ix.m[fp]; ok {
+	if old, ok := ix.m[fp]; ok && flagsOf(old)&Claimed == 0 {
 		return false
 	}
 	ix.m[fp] = loc
 	return true
-}
-
-// Delete removes fp. GC uses it for chunks no snapshot references.
-func (ix *Index) Delete(fp segment.Fingerprint) {
-	ix.mu.Lock()
-	delete(ix.m, fp)
-	ix.mu.Unlock()
 }
 
 // Replace moves fp from old to new, only if it still points at old (compare
@@ -73,11 +128,83 @@ func (ix *Index) Delete(fp segment.Fingerprint) {
 func (ix *Index) Replace(fp segment.Fingerprint, old, new segment.Location) bool {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	if cur, ok := ix.m[fp]; !ok || cur != old {
+	cur, ok := ix.m[fp]
+	if !ok || bare(cur) != old {
 		return false
 	}
-	ix.m[fp] = new
+	ix.m[fp] = with(new, flagsOf(cur))
 	return true
+}
+
+// step is how many entries are handled before other users of the index get a
+// turn. Going through 7 million entries takes seconds; backups must not stand
+// still that long.
+const step = 4096
+
+// Each calls fn for every entry, letting others use the index in between.
+// Entries added or changed meanwhile may or may not be seen. fn must not use
+// the index.
+func (ix *Index) Each(fn func(Entry, Flags)) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	n := 0
+	for fp, loc := range ix.m { // a Go map allows changes during a range, as long as they don't happen at the same moment
+		fn(Entry{fp, bare(loc)}, flagsOf(loc))
+		if n++; n%step == 0 {
+			ix.mu.RUnlock()
+			ix.mu.RLock()
+		}
+	}
+}
+
+// change applies fn to each entry that still is where e says.
+func (ix *Index) change(entries []Entry, fn func(Entry, Flags)) {
+	for len(entries) > 0 {
+		n := min(step, len(entries))
+		ix.mu.Lock()
+		for _, e := range entries[:n] {
+			if cur, ok := ix.m[e.FP]; ok && bare(cur) == e.Loc {
+				fn(e, flagsOf(cur))
+			}
+		}
+		ix.mu.Unlock()
+		entries = entries[n:]
+	}
+}
+
+// MarkPrunable flags entries.
+func (ix *Index) MarkPrunable(entries []Entry) {
+	ix.change(entries, func(e Entry, f Flags) { ix.m[e.FP] = with(e.Loc, f|Prunable) })
+}
+
+// Claim takes every entry that is still prunable and returns those. Whoever
+// comes first wins: a backup's Use, or this.
+func (ix *Index) Claim(entries []Entry) []Entry {
+	var got []Entry
+	ix.change(entries, func(e Entry, f Flags) {
+		if f == Prunable {
+			ix.m[e.FP] = with(e.Loc, sweep)
+			got = append(got, e)
+		}
+	})
+	return got
+}
+
+// Unmark makes entries live again, whatever GC had planned for them.
+func (ix *Index) Unmark(entries []Entry) {
+	ix.change(entries, func(e Entry, _ Flags) { ix.m[e.FP] = e.Loc })
+}
+
+// Sweep removes claimed entries. One that a backup has stored again in the
+// meantime points somewhere else now, and stays.
+func (ix *Index) Sweep(entries []Entry) (n int) {
+	ix.change(entries, func(e Entry, f Flags) {
+		if f == sweep {
+			delete(ix.m, e.FP)
+			n++
+		}
+	})
+	return n
 }
 
 // Len is the number of entries.
@@ -87,12 +214,12 @@ func (ix *Index) Len() int {
 	return len(ix.m)
 }
 
-// Entries copies the entries out, unsorted.
+// Entries copies the entries out, unsorted and without flags.
 func (ix *Index) Entries() []Entry {
 	ix.mu.RLock()
 	out := make([]Entry, 0, len(ix.m))
 	for fp, loc := range ix.m {
-		out = append(out, Entry{fp, loc})
+		out = append(out, Entry{fp, bare(loc)})
 	}
 	ix.mu.RUnlock()
 	return out

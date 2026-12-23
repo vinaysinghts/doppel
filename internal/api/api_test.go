@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vinaysinghts/doppel/internal/segment"
 	"github.com/vinaysinghts/doppel/internal/shared"
 	"github.com/vinaysinghts/doppel/internal/store"
 )
@@ -288,11 +289,11 @@ func TestGCBetweenUploadAndSnapshot(t *testing.T) {
 	e := setup(t)
 	a := blob(1, 20_000)
 	e.want(201, "", "PUT", e.url+"/chunks/"+sum(a), a)
-	h, err := e.set.Borrow(context.Background(), e.dir, shared.Alone, 0)
+	h, err := e.set.Borrow(context.Background(), e.dir, shared.Collect, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Store.GC(nil, store.GCOptions{}); err != nil {
+	if _, err := h.Store.GC(context.Background(), func() (map[segment.Fingerprint]struct{}, error) { return nil, nil }, store.GCOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	h.Release()

@@ -1,10 +1,13 @@
 package store
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
+	"github.com/vinaysinghts/doppel/internal/index"
 	"github.com/vinaysinghts/doppel/internal/segment"
 )
 
@@ -22,20 +25,26 @@ type GCOptions struct {
 
 // GCReport says what a pass found and did.
 type GCReport struct {
-	LiveChunks    int   // fingerprints the snapshots reference
-	Segments      int   // segments examined
-	LiveBytes     int64 // record bytes still needed
-	GarbageBytes  int64 // record bytes nothing needs: unreferenced chunks and orphan copies
-	Compacted     int   // segments rewritten or dropped
-	CopiedBytes   int64 // live bytes moved out of compacted segments
-	FreedBytes    int64 // segment file bytes deleted
-	IndexDropped  int   // index entries removed (chunks no snapshot uses)
-	MissingChunks int   // referenced by a snapshot but not in the store: damage, reported
+	LiveChunks    int           // fingerprints the snapshots reference
+	Segments      int           // segments examined
+	LiveBytes     int64         // record bytes still needed
+	GarbageBytes  int64         // record bytes nothing needs: unreferenced chunks and orphan copies
+	Compacted     int           // segments rewritten or dropped
+	CopiedBytes   int64         // live bytes moved out of compacted segments
+	FreedBytes    int64         // segment file bytes deleted
+	IndexDropped  int           // index entries removed (chunks no snapshot uses)
+	Flagged       int           // chunks marked prunable
+	Rescued       int           // of those, needed after all by a backup that ran meanwhile
+	Waited        time.Duration // for jobs that were running when marking ended
+	MissingChunks int           // referenced by a snapshot but not in the store: damage, reported
 	Took          time.Duration
 }
 
 // gcHook lets tests crash GC between steps. nil in production.
 var gcHook func(step string) error
+
+// gcNoWait skips step 2, to show in a test that data is lost without it.
+var gcNoWait bool
 
 func (s *Store) hook(step string) error {
 	if gcHook != nil {
@@ -44,94 +53,70 @@ func (s *Store) hook(step string) error {
 	return nil
 }
 
+// Marker finds the chunks that snapshots need. Each call returns those of the
+// snapshots it has not returned before: first all of them, later only new
+// ones. If any snapshot can't be read completely it must return an error, or
+// GC would delete what that snapshot needs.
+type Marker func() (map[segment.Fingerprint]struct{}, error)
+
+// ErrGCRunning means another GC of this store has not finished.
+var ErrGCRunning = errors.New("store: a garbage collection is already running")
+
+// recordHeader is what a record takes in the log besides its data.
+const recordHeader = 44
+
+// segUse is what the index says about one segment.
+type segUse struct {
+	live    int64 // bytes of records in use
+	entries int   // records the index points at, flagged ones included
+}
+
 type move struct {
 	fp       segment.Fingerprint
 	old, new segment.Location
 }
 
-// GC removes chunks that no snapshot references (mark and sweep).
+// GC deletes chunks that no snapshot needs, while backups and restores go on
+// (ADR 0022). A chunk goes from live to prunable to claimed:
 //
-// live is the mark: every fingerprint any snapshot needs, file data and
-// manifests alike. The caller must build it from ALL snapshots; a chunk left
-// out is deleted. The store lock keeps ingest out while GC runs, so nothing
-// can dedupe against a chunk GC is about to drop.
+//  1. Mark: read all snapshots, flag every other chunk Prunable.
+//  2. Wait for the sessions that are open now. They may have found a chunk
+//     before it was flagged. Sessions that begin later see the flag, so GC
+//     doesn't wait for them, however many come.
+//  3. Look at snapshots saved since step 1, and make their chunks live again.
+//  4. Pick segments with enough garbage. Claim their prunable chunks; all
+//     others become live again and can still be used by later backups.
+//  5. Copy the live records of those segments to the end of the log, fsync,
+//     point the index at the copies, drop claimed entries, write a checkpoint,
+//     delete the segment files.
 //
-// Crash safety, step by step:
-//  0. if the active segment was chosen, seal it (it can't be deleted otherwise)
-//  1. copy live records out of the chosen segments (appended, like new data)
-//  2. fsync                       — crash before here: copies are orphans
-//  3. repoint the index; drop entries for unreferenced chunks
-//  4. write a checkpoint          — crash before here: old segments still
-//     exist and a replay finds the old copies first; nothing is lost
-//  5. delete the old segments     — crash during: leftovers are all garbage,
-//     the next GC removes them
+// Until step 4 a backup that needs a flagged chunk simply takes it back. After
+// it, the backup stores the chunk again, and the index keeps the new copy.
 //
-// At no point does the index point at data that isn't on disk.
-func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCReport, error) {
+// Crash safety: flags exist only in memory, so a crash in steps 1 to 4 leaves
+// everything live. In step 5, copies are durable before the index points at
+// them, and the index is saved before a file is deleted. At no point does a
+// saved index point at data that isn't on disk.
+//
+// GC can be canceled until step 5 begins to change the index.
+func (s *Store) GC(ctx context.Context, mark Marker, opt GCOptions) (GCReport, error) {
 	start := time.Now()
-	rep := GCReport{LiveChunks: len(live)}
+	var rep GCReport
 	logger := opt.Logger
 	if logger == nil {
 		logger = s.logger
 	}
-	s.barrier.Lock() // no batch in flight while we move things
-	defer s.barrier.Unlock()
+	if !s.gcMu.TryLock() {
+		return rep, ErrGCRunning
+	}
+	defer s.gcMu.Unlock()
 
-	segs, err := s.log.Segments()
+	// 1. mark
+	live, err := mark()
 	if err != nil {
 		return rep, err
 	}
-	type segStat struct {
-		id               uint32
-		active           bool
-		size, live, dead int64
-		liveRecs         []segment.Location
-		liveFPs          []segment.Fingerprint
-	}
-	var stats []segStat
-	for _, sg := range segs {
-		if sg.Size == 0 {
-			continue
-		}
-		st := segStat{id: sg.ID, active: sg.Active, size: sg.Size}
-		scan := func(fn func(segment.Location, segment.Fingerprint) error) error {
-			if sg.Active { // measured like the others; sealed below only if chosen
-				return s.log.ScanFrom(segment.Position{Segment: sg.ID}, fn)
-			}
-			return s.log.ScanSegment(sg.ID, fn)
-		}
-		err := scan(func(loc segment.Location, fp segment.Fingerprint) error {
-			n := int64(loc.Length) + 44 // + record header
-			cur, indexed := s.idx.Get(fp)
-			_, needed := live[fp]
-			if needed && indexed && cur == loc {
-				st.live += n
-				st.liveRecs = append(st.liveRecs, loc)
-				st.liveFPs = append(st.liveFPs, fp)
-			} else {
-				st.dead += n // unreferenced, or an orphan copy the index doesn't point at
-			}
-			return nil
-		})
-		if err != nil {
-			return rep, fmt.Errorf("gc: scan segment %d: %w", sg.ID, err)
-		}
-		rep.Segments++
-		rep.LiveBytes += st.live
-		rep.GarbageBytes += st.dead
-		stats = append(stats, st)
-	}
-
-	// Index entries for chunks no snapshot uses, anywhere (including the
-	// active segment): dropped so a future ingest can't dedupe against data
-	// that may be compacted away.
-	var drop []segment.Fingerprint
-	for _, e := range s.idx.Entries() {
-		if _, needed := live[e.FP]; !needed {
-			drop = append(drop, e.FP)
-		}
-	}
-	rep.IndexDropped = len(drop)
+	rep.LiveChunks = len(live)
 	for fp := range live {
 		if _, ok := s.idx.Get(fp); !ok {
 			rep.MissingChunks++ // GC can't make this worse, but someone must know
@@ -140,99 +125,244 @@ func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCRepo
 	if rep.MissingChunks > 0 {
 		logger.Warn("snapshots reference chunks the store doesn't have", "missing", rep.MissingChunks)
 	}
-
-	var chosen []segStat
-	for _, st := range stats {
-		if st.size > 0 && float64(st.dead)/float64(st.live+st.dead) >= opt.MinGarbage && st.dead > 0 {
-			chosen = append(chosen, st)
+	var flagged []index.Entry
+	use := map[uint32]*segUse{}
+	count := func(e index.Entry, needed bool) {
+		u := use[e.Loc.Segment]
+		if u == nil {
+			u = &segUse{}
+			use[e.Loc.Segment] = u
 		}
+		u.entries++
+		if needed {
+			u.live += int64(e.Loc.Length) + recordHeader
+		}
+	}
+	s.idx.Each(func(e index.Entry, _ index.Flags) {
+		_, needed := live[e.FP]
+		if !needed {
+			flagged = append(flagged, e)
+		}
+		count(e, needed)
+	})
+	live = nil // free it before the long part
+	rep.Flagged = len(flagged)
+
+	// choose measures every segment before the given one and returns those with
+	// enough garbage. Garbage is what the index doesn't use: flagged chunks,
+	// second copies, and records of batches that never finished.
+	var before uint32
+	choose := func() ([]segment.SegmentInfo, error) {
+		segs, err := s.log.Segments()
+		if err != nil {
+			return nil, err
+		}
+		rep.Segments, rep.LiveBytes, rep.GarbageBytes = 0, 0, 0
+		var chosen []segment.SegmentInfo
+		for _, sg := range segs {
+			if sg.Size == 0 || (before != 0 && sg.ID >= before) {
+				continue
+			}
+			var used int64
+			if u := use[sg.ID]; u != nil {
+				used = u.live
+			}
+			dead := max(0, sg.Size-used)
+			rep.Segments++
+			rep.LiveBytes += used
+			rep.GarbageBytes += dead
+			if dead > 0 && float64(dead)/float64(sg.Size) >= opt.MinGarbage {
+				chosen = append(chosen, sg)
+			}
+		}
+		return chosen, nil
+	}
+	report := func(msg string, more ...any) {
+		rep.Took = time.Since(start)
+		logger.Info(msg, append([]any{"live_chunks", rep.LiveChunks, "segments", rep.Segments, "live_bytes", rep.LiveBytes,
+			"garbage_bytes", rep.GarbageBytes, "compacted", rep.Compacted, "copied_bytes", rep.CopiedBytes,
+			"freed_bytes", rep.FreedBytes, "index_dropped", rep.IndexDropped, "flagged", rep.Flagged,
+			"rescued", rep.Rescued, "waited", rep.Waited, "took", rep.Took}, more...)...)
+	}
+
+	chosen, err := choose()
+	if err != nil {
+		return rep, err
 	}
 	if opt.DryRun {
-		for _, st := range chosen {
+		for _, sg := range chosen {
 			rep.Compacted++
-			rep.CopiedBytes += st.live
-			rep.FreedBytes += st.size
+			rep.FreedBytes += sg.Size
+			if u := use[sg.ID]; u != nil {
+				rep.CopiedBytes += u.live
+			}
 		}
-		rep.Took = time.Since(start)
-		logger.Info("gc dry run", "segments", rep.Segments, "live_bytes", rep.LiveBytes,
-			"garbage_bytes", rep.GarbageBytes, "compacted", rep.Compacted, "copied_bytes", rep.CopiedBytes,
-			"freed_bytes", rep.FreedBytes, "took", rep.Took)
+		report("gc dry run")
+		return rep, nil
+	}
+	if len(chosen) == 0 {
+		// Nothing to do, so write nothing: no flags, no seal, no checkpoint.
+		report("gc: nothing worth compacting", "min_garbage", opt.MinGarbage)
 		return rep, nil
 	}
 
-	if len(chosen) == 0 && len(drop) == 0 {
-		// Nothing to do, so write nothing: no seal, no checkpoint.
-		rep.Took = time.Since(start)
-		logger.Info("gc: nothing worth compacting", "segments", rep.Segments, "live_bytes", rep.LiveBytes,
-			"garbage_bytes", rep.GarbageBytes, "min_garbage", opt.MinGarbage, "took", rep.Took)
-		return rep, nil
+	s.idx.MarkPrunable(flagged)
+	defer func() { s.idx.Unmark(flagged) }() // whatever wasn't swept is live again; does nothing after success
+	if err := s.hook("flagged"); err != nil {
+		return rep, err
 	}
-
-	// 0. the active segment can be compacted only once it is sealed
-	for _, st := range chosen {
-		if st.active {
+	// Only segments that nobody appends to any more can be deleted. Sealing
+	// must come before looking at the sessions: then every record in the older
+	// segments belongs to a session we wait for.
+	for _, sg := range chosen {
+		if sg.Active {
 			if err := s.log.Seal(); err != nil {
 				return rep, err
 			}
 		}
 	}
+	before = s.log.End().Segment
 
-	// 1. copy live records out
-	var moves []move
-	for _, st := range chosen {
-		for i, loc := range st.liveRecs {
-			fp, data, err := s.log.Read(loc)
-			if err != nil {
-				return rep, fmt.Errorf("gc: read %+v: %w", loc, err)
+	// 2. wait for whoever may have looked before the flags were set
+	waitStart := time.Now()
+	if waitFor := s.running(); len(waitFor) > 0 && !gcNoWait {
+		logger.Info("gc waiting", "jobs", len(waitFor))
+		for _, x := range waitFor {
+			select {
+			case <-x.done:
+			case <-ctx.Done():
+				return rep, ctx.Err()
 			}
-			if fp != st.liveFPs[i] || Fingerprint(data) != fp {
-				return rep, fmt.Errorf("gc: %w at %+v: refusing to copy a damaged chunk", segment.ErrCorrupt, loc)
+		}
+		rep.Waited = time.Since(waitStart)
+	}
+	if err := s.hook("waited"); err != nil {
+		return rep, err
+	}
+
+	// 3. what they saved is needed
+	fresh, err := mark()
+	if err != nil {
+		return rep, err
+	}
+	if len(fresh) > 0 {
+		var back []index.Entry
+		for _, e := range flagged {
+			if _, ok := fresh[e.FP]; ok {
+				back = append(back, e)
+			}
+		}
+		s.idx.Unmark(back)
+	}
+
+	// 4. choose for good, then claim
+	clear(use)
+	stillFlagged := 0
+	s.idx.Each(func(e index.Entry, f index.Flags) {
+		if f != 0 {
+			stillFlagged++
+		}
+		count(e, f == 0)
+	})
+	rep.Rescued = rep.Flagged - stillFlagged
+	if chosen, err = choose(); err != nil {
+		return rep, err
+	}
+	picked := map[uint32]bool{}
+	for _, sg := range chosen {
+		picked[sg.ID] = true
+	}
+	var want, leave []index.Entry
+	for _, e := range flagged {
+		if picked[e.Loc.Segment] {
+			want = append(want, e)
+		} else {
+			leave = append(leave, e)
+		}
+	}
+	s.idx.Unmark(leave)
+	claimed := s.idx.Claim(want)
+	claimedIn := map[uint32]int{}
+	for _, e := range claimed {
+		claimedIn[e.Loc.Segment]++
+	}
+	if err := s.hook("claimed"); err != nil {
+		return rep, err
+	}
+	if len(chosen) == 0 {
+		report("gc: nothing worth compacting", "min_garbage", opt.MinGarbage)
+		return rep, nil
+	}
+
+	// 5. copy live records out. From here on no entry can start or stop
+	// pointing into the chosen segments: what is in use was counted above, what
+	// was prunable is claimed, and new records go elsewhere.
+	logger.Info("gc compacting", "segments", len(chosen), "claimed", len(claimed))
+	var moves []move
+	var buf []byte
+	for _, sg := range chosen {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		copied := 0
+		buf, err = s.log.CheckSegment(sg.ID, buf, func(loc segment.Location, fp segment.Fingerprint, data []byte, err error) error {
+			if err != nil {
+				return err
+			}
+			if cur, ok := s.idx.Get(fp); !ok || cur != loc {
+				return nil // claimed, or a copy nobody uses
+			}
+			if Fingerprint(data) != fp {
+				return fmt.Errorf("%w at %+v", segment.ErrCorrupt, loc)
 			}
 			nl, err := s.log.Append(fp, data)
 			if err != nil {
-				return rep, err
+				return err
 			}
 			moves = append(moves, move{fp, loc, nl})
-			rep.CopiedBytes += int64(len(data)) + 44
+			copied++
+			rep.CopiedBytes += int64(len(data)) + recordHeader
+			return nil
+		})
+		if err != nil {
+			return rep, fmt.Errorf("gc: segment %d, nothing deleted: %w", sg.ID, err)
 		}
+		inUse := -claimedIn[sg.ID]
+		if u := use[sg.ID]; u != nil {
+			inUse += u.entries
+		}
+		if copied != inUse {
+			return rep, fmt.Errorf("gc: segment %d, nothing deleted: the index uses %d of its records, but %d were found", sg.ID, inUse, copied)
+		}
+	}
+	if err := s.log.Sync(); err != nil { // durable before anything points at them
+		return rep, err
 	}
 	if err := s.hook("copied"); err != nil {
 		return rep, err
 	}
-	// 2. make the copies durable before anything points at them
-	if err := s.log.Sync(); err != nil {
-		return rep, err
-	}
-	// 3. repoint, then drop unreferenced entries
 	for _, m := range moves {
 		if !s.idx.Replace(m.fp, m.old, m.new) {
 			return rep, fmt.Errorf("gc: index changed under us for %x", m.fp[:6])
 		}
 	}
-	for _, fp := range drop {
-		s.idx.Delete(fp)
-	}
+	rep.IndexDropped = s.idx.Sweep(claimed)
 	if err := s.hook("repointed"); err != nil {
 		return rep, err
 	}
-	// 4. checkpoint the new index before the old data goes
-	if _, err := s.checkpointHeld(); err != nil {
+	if _, err := s.Checkpoint(); err != nil { // saved before the old data goes
 		return rep, err
 	}
 	if err := s.hook("checkpointed"); err != nil {
 		return rep, err
 	}
-	// 5. delete the old segments
-	for _, st := range chosen {
-		if err := s.log.Remove(st.id); err != nil {
+	for _, sg := range chosen {
+		if err := s.log.Remove(sg.ID); err != nil {
 			return rep, err
 		}
 		rep.Compacted++
-		rep.FreedBytes += st.size
+		rep.FreedBytes += sg.Size
 	}
-	rep.Took = time.Since(start)
-	logger.Info("gc finished", "live_chunks", rep.LiveChunks, "live_bytes", rep.LiveBytes, "segments", rep.Segments,
-		"garbage_bytes", rep.GarbageBytes, "compacted", rep.Compacted, "copied_bytes", rep.CopiedBytes,
-		"freed_bytes", rep.FreedBytes, "index_dropped", rep.IndexDropped, "took", rep.Took)
+	report("gc finished")
 	return rep, nil
 }

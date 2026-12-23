@@ -157,7 +157,10 @@ func TestDeleteAndReplace(t *testing.T) {
 	if ix.Replace(fp(2), a, b) {
 		t.Fatal("Replace of an absent fingerprint succeeded")
 	}
-	ix.Delete(fp(1))
+	loc, _ := ix.Get(fp(1))
+	e := []Entry{{fp(1), loc}}
+	ix.MarkPrunable(e)
+	ix.Sweep(ix.Claim(e))
 	if _, ok := ix.Get(fp(1)); ok || ix.Len() != 0 {
 		t.Fatal("Delete left the entry")
 	}

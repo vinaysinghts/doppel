@@ -85,10 +85,18 @@ type Store struct {
 	// taken: Close skips the checkpoint if nothing was appended since.
 	ckptAppends atomic.Int64
 
-	// barrier: batches hold it shared from first Add to Commit; Checkpoint
-	// takes it exclusively, so no record is ever before the checkpoint's
-	// position yet missing from its entries.
-	barrier sync.RWMutex
+	// batches holds, for every unfinished batch, where the log ended when it
+	// began. Its records may be in the log but not in the index yet, so a
+	// checkpoint must not claim to cover anything after the earliest one.
+	batchMu sync.Mutex
+	batches map[*Batch]segment.Position
+
+	// sessions are the users that may hold references to chunks no snapshot
+	// has yet: backups, restores, API requests. GC waits for some of them.
+	sessionMu sync.Mutex
+	sessions  map[*session]struct{}
+
+	gcMu sync.Mutex // one GC at a time
 
 	// inflight holds chunks appended to the log but not yet indexed, so a
 	// second batch meeting the same new chunk reuses the record instead of
@@ -140,7 +148,8 @@ func Open(dir string, opt Options) (*Store, OpenReport, error) {
 		observe = func(time.Duration) {}
 	}
 	s := &Store{dir: dir, log: log, logger: logger, lock: lock, observeFsync: observe,
-		inflight: map[segment.Fingerprint]segment.Location{}}
+		inflight: map[segment.Fingerprint]segment.Location{},
+		batches:  map[*Batch]segment.Position{}, sessions: map[*session]struct{}{}}
 	fail := func(err error) (*Store, OpenReport, error) {
 		log.Close()
 		lock.Close()
@@ -214,8 +223,49 @@ type Batch struct {
 
 // NewBatch starts a batch. It must be finished with Commit.
 func (s *Store) NewBatch() *Batch {
-	s.barrier.RLock()
-	return &Batch{s: s, seen: map[segment.Fingerprint]struct{}{}}
+	b := &Batch{s: s, seen: map[segment.Fingerprint]struct{}{}}
+	s.batchMu.Lock() // before the first Append, or a checkpoint could miss it
+	s.batches[b] = s.log.End()
+	s.batchMu.Unlock()
+	return b
+}
+
+func (s *Store) endBatch(b *Batch) {
+	s.batchMu.Lock()
+	delete(s.batches, b)
+	s.batchMu.Unlock()
+}
+
+type session struct{ done chan struct{} }
+
+// Begin says that the caller may come to depend on chunks it finds in the
+// store, until it calls the returned function. A backup's session must last
+// until its snapshot is saved.
+func (s *Store) Begin() (end func()) {
+	x := &session{done: make(chan struct{})}
+	s.sessionMu.Lock()
+	s.sessions[x] = struct{}{}
+	s.sessionMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.sessionMu.Lock()
+			delete(s.sessions, x)
+			s.sessionMu.Unlock()
+			close(x.done)
+		})
+	}
+}
+
+// running returns the sessions open at this moment.
+func (s *Store) running() []*session {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	out := make([]*session, 0, len(s.sessions))
+	for x := range s.sessions {
+		out = append(out, x)
+	}
+	return out
 }
 
 // Add stores data unless an identical chunk is already stored or pending in
@@ -226,7 +276,7 @@ func (b *Batch) Add(data []byte) (segment.Fingerprint, bool, error) {
 	t1 := time.Now()
 	b.HashTime += t1.Sub(t0)
 	b.Chunks++
-	_, stored := b.s.idx.Get(fp)
+	_, stored := b.s.idx.Use(fp)
 	_, pending := b.seen[fp]
 	t2 := time.Now()
 	b.IndexTime += t2.Sub(t1)
@@ -272,7 +322,7 @@ func (s *Store) claim(fp segment.Fingerprint, data []byte) (segment.Location, cl
 	defer s.inflightMu.Unlock()
 	// Look again: the owner may have committed since Add's lock-free check.
 	// Commit indexes before it unregisters, so one of the two always has it.
-	if loc, ok := s.idx.Get(fp); ok {
+	if loc, ok := s.idx.Use(fp); ok {
 		return loc, claimStored, nil
 	}
 	if loc, ok := s.inflight[fp]; ok {
@@ -294,7 +344,7 @@ func (b *Batch) Commit() error {
 		return errors.New("store: batch already committed")
 	}
 	b.done = true
-	defer b.s.barrier.RUnlock()
+	defer b.s.endBatch(b) // after indexing
 	if len(b.pending) == 0 {
 		return nil
 	}
@@ -345,45 +395,60 @@ var ErrNotFound = errors.New("store: chunk not found")
 // CRC and a fresh hash of the data must both match.
 func (s *Store) Get(fp segment.Fingerprint) ([]byte, error) {
 	loc, ok := s.idx.Get(fp)
-	if !ok {
-		return nil, ErrNotFound
+	for {
+		if !ok {
+			return nil, ErrNotFound
+		}
+		gotFP, data, err := s.log.Read(loc)
+		if err == nil && (gotFP != fp || Fingerprint(data) != fp) {
+			err = fmt.Errorf("%w: fingerprint mismatch at %+v", segment.ErrCorrupt, loc)
+		}
+		if err == nil {
+			return data, nil
+		}
+		// GC may have moved the chunk and deleted the old segment since we
+		// looked. If it is somewhere else now, read it there.
+		now, still := s.idx.Get(fp)
+		if still && now == loc {
+			return nil, err
+		}
+		loc, ok = now, still
 	}
-	gotFP, data, err := s.log.Read(loc)
-	if err != nil {
-		return nil, err
-	}
-	if gotFP != fp || Fingerprint(data) != fp {
-		return nil, fmt.Errorf("%w: fingerprint mismatch at %+v", segment.ErrCorrupt, loc)
-	}
-	return data, nil
 }
 
 // Checkpoint saves the index so the next Open replays only newer records.
+//
+// It doesn't stop writers. It covers the log only up to the first record that
+// an unfinished batch may have written; later records are replayed. Replaying
+// one that the checkpoint already has changes nothing.
 func (s *Store) Checkpoint() (int, error) {
 	t0 := time.Now()
-	s.barrier.Lock() // wait for in-flight batches; no new ones start
-	waited := time.Since(t0)
-	covers := s.log.End()
-	entries := s.idx.Entries()
 	appends := s.log.Stats().Appends
-	s.barrier.Unlock() // sorting and writing happen without blocking writers
-	return s.writeCheckpoint(covers, entries, appends, t0, waited)
+	s.batchMu.Lock()
+	covers := s.log.End()
+	open := len(s.batches)
+	for _, p := range s.batches {
+		if p.Segment < covers.Segment || (p.Segment == covers.Segment && p.Offset < covers.Offset) {
+			covers = p
+		}
+	}
+	s.batchMu.Unlock()
+	// The entries come second: everything before covers is indexed by now.
+	n, err := s.writeCheckpoint(covers, s.idx.Entries(), t0)
+	if err == nil && open == 0 {
+		s.ckptAppends.Store(appends)
+	}
+	return n, err
 }
 
-// checkpointHeld is Checkpoint for a caller already holding the barrier (GC).
-func (s *Store) checkpointHeld() (int, error) {
-	return s.writeCheckpoint(s.log.End(), s.idx.Entries(), s.log.Stats().Appends, time.Now(), 0)
-}
-
-func (s *Store) writeCheckpoint(covers segment.Position, entries []index.Entry, appends int64, t0 time.Time, waited time.Duration) (int, error) {
+func (s *Store) writeCheckpoint(covers segment.Position, entries []index.Entry, t0 time.Time) (int, error) {
 	err := index.WriteCheckpoint(filepath.Join(s.dir, ckptName), index.Checkpoint{Covers: covers, Entries: entries})
 	if err != nil {
 		s.logger.Error("checkpoint failed", "err", err)
 		return len(entries), err
 	}
-	s.ckptAppends.Store(appends)
 	s.logger.Info("checkpoint written", "entries", len(entries), "covers_segment", covers.Segment,
-		"covers_offset", covers.Offset, "barrier_wait", waited, "took", time.Since(t0))
+		"covers_offset", covers.Offset, "took", time.Since(t0))
 	return len(entries), nil
 }
 
@@ -406,7 +471,11 @@ func (s *Store) CheckSegment(id uint32, buf []byte, fn func(segment.Location, se
 	return s.log.CheckSegment(id, buf, fn)
 }
 
-// Lookup returns where fp is stored.
+// Use reports whether the store has fp, for a caller that will refer to it: it
+// keeps GC from deleting the chunk before the caller's session ends.
+func (s *Store) Use(fp segment.Fingerprint) (segment.Location, bool) { return s.idx.Use(fp) }
+
+// Lookup returns where fp is stored, for reading or inspection only. See Use.
 func (s *Store) Lookup(fp segment.Fingerprint) (segment.Location, bool) { return s.idx.Get(fp) }
 
 // Stats returns counters since Open.

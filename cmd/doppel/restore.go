@@ -105,17 +105,19 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	snap, err := pickSnapshot(*dir, *id, *root)
-	if err != nil {
-		fmt.Fprintf(stderr, "doppel: snapshot: %v\n", err)
-		return 1
-	}
 	s, err := openExisting(ctx, *dir, shared.Together, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
 	}
 	defer s.Close()
+	// Only now: if the snapshot is forgotten from here on, GC still keeps its
+	// chunks until this restore is done.
+	snap, err := pickSnapshot(*dir, *id, *root)
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: snapshot: %v\n", err)
+		return 1
+	}
 
 	mr, err := snapshot.OpenManifest(s.Store, snap)
 	if err != nil {
@@ -123,6 +125,7 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	var todo []manifest.Entry
+	absent := 0               // chunks that are damaged or deleted
 	tops := map[string]bool{} // top-level names, to suggest when -only matches nothing
 	for {
 		e, err := mr.Next()
@@ -139,12 +142,24 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		if strings.HasPrefix(e.Path, *only) {
+			for _, fp := range e.Chunks { // see snapshot.OpenManifest
+				if _, ok := s.Use(fp); !ok {
+					absent++
+				}
+			}
 			todo = append(todo, e)
 		}
 		if len(tops) < 1000 {
 			top, _, _ := strings.Cut(e.Path, "/")
 			tops[top] = true
 		}
+	}
+	if absent > 0 {
+		if _, err := snapshot.Load(*dir, snap.ID); errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintf(stderr, "doppel: snapshot %s was deleted just as this restore started; nothing was written\n", snap.ID)
+			return 1
+		}
+		logger.Error("chunks missing from the store; files that need them will fail", "missing", absent)
 	}
 	if len(todo) == 0 && *only != "" {
 		names := make([]string, 0, len(tops))
