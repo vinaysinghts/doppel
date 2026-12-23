@@ -166,9 +166,9 @@ goroutines and reads [`Stats` :620](../internal/segment/segment.go#L620) for the
 | 1 | [`ingest` :75](../cmd/doppel/ingest.go#L75) | Parse flags, validate FastCDC params (default 4/16/128 KiB). |
 | 2 | [`openStore` :123](../cmd/doppel/main.go#L123) → [`store.Open` :105](../internal/store/store.go#L105) | Open the segment log (torn tail cut). [`ReadCheckpoint` :194](../internal/index/index.go#L194): valid → [`FromCheckpoint` :242](../internal/index/index.go#L242) then [`ScanFrom` :444](../internal/segment/segment.go#L444) replays newer records; missing, damaged or ahead of the log → full replay. |
 | 3 | `ingest` | `scan.Walk`, then `pool.Run`: one FastCDC splitter per worker. |
-| 4 | [`ingestFile` :435](../cmd/doppel/ingest.go#L435) → [`NewBatch` :199](../internal/store/store.go#L199) | Open the file with `OpenStable`; start a batch (takes the checkpoint barrier shared). |
+| 4 | [`ingestFile` :435](../cmd/doppel/ingest.go#L435) → [`NewBatch` :199](../internal/store/store.go#L199) | Open the file with `OpenStable`; start a batch (registers where the log ends, for checkpoints). |
 | 5 | [`Batch.Add` :206](../internal/store/store.go#L206) | SHA-256 the chunk. In the index or already in this batch → dup, write nothing. Else `claim`: reuse the record if another batch is writing it, or `log.Append` (page cache only) and register it (ADR 0015). |
-| 6 | [`Batch.Commit` :275](../internal/store/store.go#L275) | One `log.Sync` for the whole file (data), then [`index.Add` :54](../internal/index/index.go#L54) per entry (pointers). Then remove them from the in-flight table. Release the barrier. |
+| 6 | [`Batch.Commit` :275](../internal/store/store.go#L275) | One `log.Sync` for the whole file (data), then [`index.Add` :54](../internal/index/index.go#L54) per entry (pointers). Then remove them from the in-flight table. Unregister the batch. |
 | 7 | `ingestFile` | `Check` the file didn't change while read. |
 | 8 | [`Checkpoint` :344](../internal/store/store.go#L344) | Barrier exclusive: [`End` :435](../internal/segment/segment.go#L435) + [`Entries` :91](../internal/index/index.go#L91). Release, then [`WriteCheckpoint` :139](../internal/index/index.go#L139): `.tmp`, fsync, rename, fsync dir. |
 | 9 | `ingest` | Print files, chunks new vs dup, bytes written, % saved, fsyncs, orphans. |
@@ -226,7 +226,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `internal/zips/zips.go` | `zips` | `Check`, `Zip.Covered` | Is every file in a zip also outside it? |
 | `internal/segment/check.go` | `segment` | `CheckSegment`, `recordSize`, `nextValid` | Read a segment once, in a small window, and continue after damage |
 | `internal/manifest/manifest.go` | `manifest` | `Entry`, `Writer`, `NewWriter`, `Add`, `Close`, `Reader`, `NewReader`, `Next`, `ReadAll` | Sorted binary file list: path, metadata, chunk fingerprints |
-| `internal/snapshot/snapshot.go` | `snapshot` | `Snapshot`, `NewID`, `WriteManifest`, `OpenManifest`, `chunkReader`, `Save`, `List`, `Load`, `Latest`, `LiveSet`, `Forget` | Manifest in and out of the store; snapshot JSON as commit point |
+| `internal/snapshot/snapshot.go` | `snapshot` | `Snapshot`, `NewID`, `WriteManifest`, `OpenManifest`, `chunkReader`, `Save`, `List`, `Load`, `Latest`, `NewMarker`, `LiveSet`, `Forget` | Manifest in and out of the store; snapshot JSON as commit point |
 | `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
 | `internal/search/bm25.go` | `search` | `Hit`, `BM25`, `posting`, `NewBM25`, `Search`, `Tokenize` | Keyword search, the retrieval baseline |
 | `internal/evalset/evalset.go` | `evalset` | `Case`, `Load`, `Searcher`, `Result`, `Miss`, `Run` | recall@k and MRR for any search function |

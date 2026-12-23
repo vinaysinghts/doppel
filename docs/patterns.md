@@ -8,7 +8,7 @@ changes a pattern.
 | --- | --- |
 | 1 | Pipes and filters, cheapest-filter-first, strategy via function value, composition root, partial-failure tolerance, deterministic output, internal package boundary, table-driven tests, test double, ADRs, docs as code |
 | 3 | Append-only log, segmented log, checksummed framing, group commit (leader/follower), write-then-ack, data before pointer, fail-stop on fsync error, point-in-time recovery, crash-injection test, exhaustive truncation test |
-| 3 | Rebuildable cache (log as source of truth), checkpoint + replay, atomic file replace, checkpoint barrier, batching (one fsync per file), first-writer-wins with orphans, end-to-end verification |
+| 3 | Rebuildable cache (log as source of truth), checkpoint + replay, atomic file replace, fuzzy checkpoint, batching (one fsync per file), first-writer-wins with orphans, end-to-end verification |
 | 3 | Structured logging, correlation ID (run_id), injected logger, stdout/stderr split, time accounting per stage (with idle), cheap-when-off logging |
 | 3 | Profiling behind flags (CPU, heap, block, mutex, trace, live pprof), profile paths logged with run_id, runtime health in progress logs |
 | 3 | Content-addressed metadata (manifest stored as chunks), commit-point file, incremental scan by metadata, untrusted-input restore (IsLocal, verify, temp + rename) |
@@ -266,10 +266,11 @@ changes a pattern.
   Each step is needed: skip the first fsync and the rename can point at
   empty blocks; skip the directory fsync and the rename can vanish.
 
-### Checkpoint barrier
-- **Where:** `Store.barrier`: batches hold it shared, `Checkpoint` exclusive.
-- **Why:** without it a record before the checkpoint's position but indexed
-  after the snapshot would be in neither: silently missing from the index.
+### Fuzzy checkpoint
+- **Where:** `Store.Checkpoint`, `Store.batches`.
+- **Why:** writers never stop. The checkpoint covers the log up to the start of
+  the oldest open batch, and replaying the rest twice does no harm. It
+  replaced a barrier that had to wait for every open batch (ADR 0022).
 
 ### End-to-end verification
 - **Where:** `Store.Get` re-hashes the data and compares to the fingerprint;
@@ -301,7 +302,7 @@ changes a pattern.
   (path traversal), and a half-restored file must never look complete.
 
 ### Mark and sweep (and abort on an incomplete mark)
-- **Where:** `snapshot.LiveSet` (mark), `store.GC` (sweep)
+- **Where:** `snapshot.NewMarker` (mark), `store.GC` (sweep)
   ([ADR 0014](decisions/0014-garbage-collection.md)).
 - **Why:** no per-chunk counters to keep consistent through crashes. If any
   snapshot can't be read, GC stops: when unsure, delete nothing.
