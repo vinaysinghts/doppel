@@ -182,6 +182,17 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 
 ---
 
+## 3e. Logs, test data and the viewer
+
+| You do | Runs | Which uses |
+|---|---|---|
+| any `doppel` command | `run` (logs.go) → `dispatch` (main.go) | `runlog.Files`, `runlog.NewHandler` |
+| `doppel logs` | `runLogs` (cmd/doppel/logs.go) | `runlog.Read`, `runlog.Bundle` |
+| `triage logs` | `runLogs` (cmd/triage/main.go) | `runlog.Read`, `search.BM25` |
+| `doppel testdata` | cmd/doppel/testdata.go | nothing else in doppel, on purpose |
+| Look inside a snapshot | `browse`, `file`, `chunkInfo` (app.js) | internal/api/view.go: `tree`, `layout`, `users` |
+| Look inside a store | `segments` (app.js) | internal/api/view.go: `segments` → `store.Each` |
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |

@@ -46,6 +46,13 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
   ([ADR 0021](docs/decisions/0021-rest-api.md)). Several backups can run into
   one store at once ([ADR 0020](docs/decisions/0020-parallel-jobs.md)), also while
   garbage is collected ([ADR 0022](docs/decisions/0022-concurrent-gc.md)).
+- `doppel testdata`: makes a folder whose dedupe answer is known, and with
+  `-change` plays a day of work on it.
+- `doppel logs`: what earlier runs did and why they failed. `triage logs`
+  searches the incidents for the last failure.
+- "Look inside" in the UI: a snapshot's folders, a file's chunks, who else uses
+  a chunk, and the segments of a store
+  ([ADR 0023](docs/decisions/0023-logs-test-data-viewer.md)).
 - `cmd/triage` searches past incidents and runbooks, and measures search
   quality on an eval set: the retrieval half of the AI failure-triage
   assistant ([ADR 0008](docs/decisions/0008-triage-assistant-retrieval.md)).
@@ -83,6 +90,16 @@ go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents
 # then open http://127.0.0.1:7420
 go run ./cmd/doppel serve -store ~/doppel-store
+# test data with a known answer, then a day of work on it
+go run ./cmd/doppel testdata -to /tmp/work -size 500MiB
+go run ./cmd/doppel testdata -to /tmp/work -change 5
+
+# what failed today, one run in full, and a zip for a bug report
+go run ./cmd/doppel logs -errors
+go run ./cmd/doppel logs -run last-failed
+go run ./cmd/doppel logs -bundle report.zip
+go run ./cmd/triage logs
+
 # while serve runs: back up through its API, twice
 go run ./cmd/doppel push -store ~/doppel-store ~/Pictures
 # the API: list stores, then look around

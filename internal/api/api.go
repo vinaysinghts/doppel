@@ -87,9 +87,13 @@ func (s *Server) Routes() []Route {
 		{"POST", st + "/chunks", s.putBulk},
 		{"PUT", st + "/chunks/{sha256}", s.putChunk},
 		{"GET", st + "/chunks/{sha256}", s.getChunk},
+		{"GET", st + "/chunks/{sha256}/users", s.users},
+		{"GET", st + "/segments", s.segments},
 		{"GET", st + "/snapshots", s.listSnapshots},
 		{"POST", st + "/snapshots", s.createSnapshot},
 		{"GET", st + "/snapshots/{snapshot}", s.getSnapshot},
+		{"GET", st + "/snapshots/{snapshot}/tree", s.tree},
+		{"GET", st + "/snapshots/{snapshot}/layout/{path...}", s.layout},
 		{"GET", st + "/snapshots/{snapshot}/files", s.listFiles},
 		{"GET", st + "/snapshots/{snapshot}/files/{path...}", s.getFile},
 	}

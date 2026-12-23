@@ -266,6 +266,7 @@ function snapPanel(p, s, before) {
     facts([["Taken", when(s.time)], ["Files", num(s.files) + (diff ? ` (${diff > 0 ? "+" : "\u2212"}${num(Math.abs(diff))})` : "")], ["Size", bytes(s.bytes)], ["File list", bytes(s.manifest_bytes)]]),
     h("div", { class: "actions" },
       h("button", { class: "primary", onclick: () => restoreDialog(p, s) }, "Restore"),
+      h("button", { onclick: () => browse(p, s.id, "") }, "Look inside"),
       h("button", { onclick: () => confirmDialog("Forget this snapshot?", `You won't be able to restore ${tidy(p.source)} as it was on ${when(s.time)}. Other snapshots aren't affected. Its space comes back when you reclaim space in the store.`, "Forget snapshot",
         () => submit({ kind: "forget", store: p.store, snapshot: s.id })) }, "Forget")));
 }
@@ -291,6 +292,7 @@ function renderStores() {
         facts([["Unique chunks", v(num(s.chunks))], ["Segments", v(num(s.segments))], ["Free on this disk", s.disk_free < 0 ? "\u2013" : bytes(s.disk_free)],
           ["Garbage", gc ? bytes(garbage) : "Not measured"], ["Last verified", vf ? (vf.status === "done" ? ago(vf.finished) : h("span", { class: "bad" }, "Problems found")) : "Never"]])),
       h("div", { class: "actions" },
+        h("button", { "data-key": "in" + s.path, disabled: !!s.error, onclick: () => segments(s) }, "Look inside"),
         h("button", { "data-key": "gc" + s.path, disabled: !!s.error, onclick: () => gcDialog(s) }, "Reclaim space"),
         h("button", { "data-key": "vf" + s.path, disabled: !!s.error, onclick: () => attempt(submit({ kind: "verify", store: s.path })) }, "Verify"),
         h("button", { "data-key": "rm" + s.path, onclick: () => confirmDialog("Remove this store from the list?", `The store and its snapshots stay on disk at ${tidy(s.path)}. You can add it again at any time.`, "Remove from list",
@@ -385,7 +387,101 @@ function gcDialog(s) {
 }
 $("new-backup").addEventListener("click", () => backupDialog());
 $("add-store").addEventListener("click", () => form("Add an existing store", [h("label", { class: "field" }, h("span", {}, "Store folder"), folderInput("path", "", "~/doppel-store"))], "Add store", (f) => api("POST", "/api/stores", { path: f.path.value })));
-for (const d of [$("dlg"), $("drawer")]) d.addEventListener("click", (e) => { if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); } });
+for (const d of [$("dlg"), $("drawer"), $("view")]) d.addEventListener("click", (e) => { if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); } });
+
+/* ---------- looking inside ---------- */
+
+let viewing = 0; // answers to an older click are dropped
+const ids = new Map(); // store folder to the ID the API uses
+async function storeURL(path) {
+  if (!ids.has(path)) for (const s of (await api("GET", "/v1/stores")).stores) ids.set(s.path, s.id);
+  return "/v1/stores/" + ids.get(path);
+}
+const escPath = (p) => p.split("/").map(encodeURIComponent).join("/");
+const oct = (m) => m.toString(8).padStart(3, "0");
+// lookAt fetches with get and draws with draw(data). The old content stays until
+// the new one is there, so nothing jumps.
+async function lookAt(get, draw) {
+  const mine = ++viewing, v = $("view");
+  if (!v.open) { v.replaceChildren(h("div", {}, h("p", { class: "soft" }, "Opening the store"))); v.showModal(); }
+  v.classList.add("busy");
+  let kids;
+  try { kids = draw(await get()); } catch (e) { kids = [viewHead("That didn't work"), h("p", { class: "bad" }, e.message)]; }
+  if (mine !== viewing || !v.open) return;
+  v.classList.remove("busy");
+  v.replaceChildren(h("div", {}, ...kids.filter(Boolean)));
+  v.scrollTop = 0;
+}
+$("view").addEventListener("close", () => { viewing++; });
+const viewHead = (title, note, ...extra) => h("div", { class: "drawer-head" }, h("div", {}, h("h2", {}, title), note && h("p", { class: "soft" }, note)), ...extra, h("button", { onclick: () => $("view").close() }, "Close"));
+
+function crumbs(p, id, path) {
+  const parts = path ? path.split("/") : [];
+  return h("nav", { class: "crumbs", "aria-label": "Folder" }, [base(p.source), ...parts].flatMap((name, i) => i === parts.length ? h("b", {}, name)
+    : [h("button", { class: "link", onclick: () => browse(p, id, parts.slice(0, i).join("/")) }, name), h("span", { class: "soft" }, " / ")]));
+}
+function browse(p, id, path) {
+  const plan = S.plans.find((x) => x.source === p.source && x.store === p.store) || p;
+  const pick = h("select", { "aria-label": "Snapshot", onchange: (e) => browse(p, e.target.value, path) }, [...plan.snapshots].reverse().map((s) => h("option", { value: s.id }, when(s.time))));
+  pick.value = id;
+  return lookAt(async () => api("GET", `${await storeURL(p.store)}/snapshots/${id}/tree?path=${encodeURIComponent(path)}`), (d) => [
+    viewHead(base(p.source), "Snapshot contents", pick), crumbs(p, id, path),
+    h("p", { class: "soft" }, `${plural(d.files, "file")}, ${bytes(d.size)}`),
+    d.entries.length ? h("ul", { class: "tree" }, d.entries.map((e) => {
+      const at = (path ? path + "/" : "") + e.name;
+      return h("li", {}, h("button", { onclick: () => (e.dir ? browse(p, id, at) : file(p, id, at)) },
+        h("svg", { viewBox: "0 0 20 20", "aria-hidden": "true" }, h("path", { d: e.dir ? "M2.5 5.5h5l2 2h8v8.5h-15z" : "M5 2.5h6.5l4 4v11H5zM11.5 2.5v4h4" })),
+        h("span", {}, e.name), h("span", { class: "soft r" }, e.dir ? plural(e.files, "file") : when(e.mtime_ns / 1e6)), h("span", { class: "r" }, bytes(e.size))));
+    })) : h("p", { class: "soft" }, "This snapshot holds no files."),
+    d.count > d.entries.length && h("p", { class: "soft" }, `The first ${num(d.entries.length)} of ${num(d.count)}.`)]);
+}
+
+const strip = 600; // chunks drawn; more would only be noise
+function file(p, id, path) {
+  let url;
+  return lookAt(async () => { url = await storeURL(p.store); return api("GET", `${url}/snapshots/${id}/layout/${escPath(path)}`); }, (d) => {
+    const about = h("section", { class: "chunk", "aria-live": "polite" }, h("p", { class: "soft" }, "Select a chunk to see where it is and which files use it."));
+    let on = null;
+    const cells = d.chunks.slice(0, strip).map((c, i) => {
+      const b = h("button", { class: c.missing ? "gone" : c.repeat ? "again" : "", style: `flex-basis:${Math.max(6, Math.round(c.size / 1024))}px`, title: bytes(c.size), "aria-label": `Chunk ${i + 1}, ${bytes(c.size)}${c.repeat ? ", seen before in this file" : ""}`,
+        onclick: () => { if (on) on.removeAttribute("aria-current"); (on = b).setAttribute("aria-current", "true"); chunkInfo(about, url, c, i); } });
+      return b;
+    });
+    return [viewHead(base(path), "", h("a", { class: "button", href: `${url}/snapshots/${id}/files/${escPath(path)}`, download: base(path) }, "Download")), crumbs(p, id, path),
+      facts([["Size", bytes(d.size)], ["Changed", when(d.mtime_ns / 1e6)], ["Permissions", oct(d.mode)], ["Chunks", num(d.count)], ["Different chunks", num(d.different)], ["Lies in", plural(d.segments, "segment")]]),
+      h("section", {}, h("h3", {}, "The file, chunk by chunk"),
+        cells.length ? h("div", { class: "strip" }, cells) : h("p", { class: "soft" }, "The file is empty, so it has no chunks."),
+        cells.length > 0 && h("p", { class: "soft" }, h("span", { class: "key", style: "--c:var(--new)" }, "First time in this file"), "\u2002 ", h("span", { class: "key", style: "--c:var(--dup)" }, "Same as an earlier chunk of it"), d.count > cells.length && `\u2002 The first ${num(cells.length)} of ${num(d.count)}.`)),
+      cells.length > 0 && about];
+  });
+}
+function chunkInfo(box, url, c, i) {
+  const who = h("div", {}, h("button", { onclick: async (e) => {
+    e.target.disabled = true; e.target.textContent = "Reading every snapshot's file list";
+    try {
+      const d = await api("GET", `${url}/chunks/${c.sha256}/users`), byFile = new Map();
+      for (const u of d.users) { const k = u.root + "\n" + u.path; byFile.set(k, [...(byFile.get(k) || []), u]); }
+      const n = byFile.size;
+      who.replaceChildren(h("p", {}, d.count > d.users.length ? `Used ${num(d.count)} times. The newest ${num(d.users.length)}:` : `Stored once, used by ${plural(n, "file")} in ${plural(new Set(d.users.map((u) => u.snapshot)).size, "snapshot")}.`),
+        h("ul", { class: "users" }, [...byFile.values()].map((us) => h("li", {}, h("span", { class: "path" }, us[0].path ? tidy(us[0].root) + "/" + us[0].path : "File list of " + tidy(us[0].root)), h("span", { class: "soft" }, plural(us.length, "snapshot"))))));
+    } catch (x) { who.replaceChildren(h("p", { class: "bad" }, x.message)); }
+  } }, "Which files use it?"));
+  box.replaceChildren(h("h3", {}, "Chunk " + num(i + 1)),
+    c.missing ? h("p", { class: "bad" }, "The store doesn't have this chunk. Run Verify to see how much is affected.") : facts([["Size", bytes(c.size)], ["Segment", num(c.segment)], ["At byte", num(c.segment_offset)]]),
+    h("p", { class: "path soft" }, c.sha256), !c.missing && who);
+}
+
+function segments(s) {
+  return lookAt(async () => api("GET", (await storeURL(s.path)) + "/segments"), (d) => {
+    const g = d.segments, size = g.reduce((a, x) => a + x.size, 0), used = g.reduce((a, x) => a + x.used, 0);
+    return [viewHead(base(s.path), "The files that hold the chunks"),
+      facts([["Segments", num(g.length)], ["On disk", bytes(size)], ["In the index", bytes(used)], ["Chunks", num(g.reduce((a, x) => a + x.chunks, 0))]]),
+      h("section", {}, h("h3", {}, "Every segment"),
+        h("div", { class: "segs" }, g.map((x) => h("i", { class: x.active ? "now" : "", style: `--f:${x.size ? (100 * x.used) / x.size : 100}%`, title: `Segment ${x.id}: ${bytes(x.size)}, ${plural(x.chunks, "chunk")}, ${x.size ? Math.round((100 * x.used) / x.size) : 100}% in the index${x.active ? ", new data goes here" : ""}` }))),
+        h("p", { class: "soft" }, h("span", { class: "key", style: "--c:var(--both)" }, "In the index"), "\u2002 ", h("span", { class: "key", style: "--c:var(--new)" }, "Left behind, garbage")),
+        h("p", { class: "soft" }, "Chunks of forgotten snapshots stay in the index until you reclaim space. To see how much that is, choose Reclaim space, then Only measure."))];
+  });
+}
 
 /* ---------- job details ---------- */
 

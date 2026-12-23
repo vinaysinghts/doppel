@@ -569,6 +569,34 @@ sequenceDiagram
 
 ---
 
+## 18. Logs, test data and the viewer
+
+[ADR 0023](decisions/0023-logs-test-data-viewer.md).
+
+```mermaid
+flowchart LR
+  cmd[doppel command] --> H[runlog handler]
+  srv[doppel serve] --> H
+  H --> term[terminal]
+  H --> day[("doppel-DATE.jsonl")]
+  day --> logs[doppel logs]
+  day --> tri[triage logs]
+  tri --> inc[(incidents)]
+  logs --> zip[bundle.zip]
+```
+
+What the viewer reads for each question:
+
+```mermaid
+flowchart LR
+  tree[folder list] --> man[manifest]
+  layout[a file's chunks] --> man
+  layout --> idx[index: segment and offset]
+  users[who uses a chunk] --> all[every manifest]
+  segs[segment map] --> idx
+  segs --> files[segment file sizes]
+```
+
 ## Open questions (shown nowhere above yet)
 
 - **APFS clones and reflinks** appear as duplicates but share blocks, so deleting one may free little. (Hardlinks: solved in week 2, [ADR 0003](decisions/0003-exclude-hardlinks.md).)

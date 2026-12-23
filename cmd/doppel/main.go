@@ -7,12 +7,15 @@
 //	doppel gc        -store DIR [-min-garbage 0.2] [-dry-run]
 //	doppel serve     [-addr 127.0.0.1:7420] [-store DIR]   web UI, API and /metrics
 //	doppel push      [-server URL] -store ID|DIR PATH   back up through a server's API
+//	doppel testdata  -to DIR [-size 500MiB] [-copies 20] [-edited 20] | -to DIR -change 5
+//	doppel logs      [-since 24h] [-run ID|last-failed] [-errors] [-bundle FILE.zip]
 //	doppel stats     -store DIR
 //	doppel verify    -store DIR
 //
 // Logging (all commands): -log-level debug|info|warn|error, -log-format
 // text|json, -log-file PATH. Logs go to stderr by default; the final report
-// goes to stdout. At debug level every file and every batch is logged.
+// goes to stdout. Every run is also logged to a file per day, kept for 30 days:
+// see doppel logs. DOPPEL_LOG_DIR moves these files, or "off" stops them. At debug level every file and every batch is logged.
 //
 // Profiling (all commands): -cpuprofile, -memprofile, -blockprofile,
 // -mutexprofile, -trace FILE, or -pprof-addr localhost:6060 for live
@@ -24,8 +27,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -36,6 +37,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vinaysinghts/doppel/internal/runlog"
 	"github.com/vinaysinghts/doppel/internal/segment"
 	"github.com/vinaysinghts/doppel/internal/shared"
 	"github.com/vinaysinghts/doppel/internal/store"
@@ -48,9 +50,9 @@ func main() {
 	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|forget|gc|stats|verify|push|serve -store DIR [flags]")
+		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|forget|gc|stats|verify|push|logs|testdata|serve -store DIR [flags]")
 		return 2
 	}
 	switch args[0] {
@@ -68,6 +70,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return forget(args[1:], stdout, stderr)
 	case "gc":
 		return gc(ctx, args[1:], stdout, stderr)
+	case "testdata":
+		return testdata(args[1:], stdout, stderr)
+	case "logs":
+		return logs(args[1:], stdout, stderr)
 	case "push":
 		return push(ctx, args[1:], stdout, stderr)
 	case "serve":
@@ -118,9 +124,11 @@ func (lf *logFlags) newLogger(stderr io.Writer, cmd string) (*slog.Logger, func(
 		closeFn()
 		return nil, nil, fmt.Errorf("bad -log-format %q", lf.format)
 	}
-	id := make([]byte, 4)
-	rand.Read(id)
-	return slog.New(h).With("run_id", hex.EncodeToString(id), "cmd", cmd), closeFn, nil
+	id := "-"
+	if r, ok := stderr.(*runIO); ok {
+		id, h = r.id, runlog.NewHandler(h, r.sink, level)
+	}
+	return slog.New(h).With("run_id", id, "cmd", cmd), closeFn, nil
 }
 
 // opened is a store as commands see it: their own, or one shared with the

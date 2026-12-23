@@ -462,6 +462,12 @@ func (s *Store) Read(loc segment.Location) (segment.Fingerprint, []byte, error) 
 	return s.log.Read(loc)
 }
 
+// Each calls fn for every chunk in the index, in no order, while others go on
+// using the store. fn must not use the store.
+func (s *Store) Each(fn func(index.Entry)) {
+	s.idx.Each(func(e index.Entry, _ index.Flags) { fn(e) })
+}
+
 // Segments lists the log's segment files, oldest first.
 func (s *Store) Segments() ([]segment.SegmentInfo, error) { return s.log.Segments() }
 

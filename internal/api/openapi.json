@@ -992,6 +992,428 @@
      }
     }
    }
+  },
+  "/v1/stores/{store}/chunks/{sha256}/users": {
+   "get": {
+    "operationId": "chunkUsers",
+    "summary": "Which files contain this chunk?",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "sha256",
+      "in": "path",
+      "required": true,
+      "description": "SHA-256 of the chunk's bytes",
+      "schema": {
+       "$ref": "#/components/schemas/SHA256"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "users",
+          "count"
+         ],
+         "properties": {
+          "users": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/ChunkUser"
+           }
+          },
+          "count": {
+           "type": "integer"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    },
+    "description": "Reads the file lists of all snapshots, so it takes seconds on a big store. Lists at most 100."
+   }
+  },
+  "/v1/stores/{store}/segments": {
+   "get": {
+    "operationId": "listSegments",
+    "summary": "The store's log files and how full they are",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "segments"
+         ],
+         "properties": {
+          "segments": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Segment"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores/{store}/snapshots/{snapshot}/tree": {
+   "get": {
+    "operationId": "listFolder",
+    "summary": "List one folder of a snapshot",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "snapshot",
+      "in": "path",
+      "required": true,
+      "description": "Snapshot ID",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "path",
+      "in": "query",
+      "description": "Folder inside the backup; empty for the top",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "entries",
+          "count",
+          "files",
+          "size"
+         ],
+         "properties": {
+          "entries": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/TreeEntry"
+           }
+          },
+          "count": {
+           "type": "integer"
+          },
+          "files": {
+           "type": "integer"
+          },
+          "size": {
+           "type": "integer",
+           "format": "int64"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    },
+    "description": "Folders first, then by name. At most 2000 entries; count says how many there are."
+   }
+  },
+  "/v1/stores/{store}/snapshots/{snapshot}/layout/{path}": {
+   "get": {
+    "operationId": "fileLayout",
+    "summary": "A file's chunks and where they lie in the store",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "snapshot",
+      "in": "path",
+      "required": true,
+      "description": "Snapshot ID",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "path",
+      "in": "path",
+      "required": true,
+      "description": "Path inside the backup",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "path",
+          "size",
+          "mode",
+          "mtime_ns",
+          "chunks",
+          "count",
+          "different",
+          "segments"
+         ],
+         "properties": {
+          "path": {
+           "type": "string"
+          },
+          "size": {
+           "type": "integer",
+           "format": "int64"
+          },
+          "mode": {
+           "type": "integer"
+          },
+          "mtime_ns": {
+           "type": "integer",
+           "format": "int64"
+          },
+          "chunks": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Piece"
+           }
+          },
+          "count": {
+           "type": "integer"
+          },
+          "different": {
+           "type": "integer"
+          },
+          "segments": {
+           "type": "integer"
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    },
+    "description": "At most 5000 chunks; count says how many there are."
+   }
   }
  },
  "components": {
@@ -1146,6 +1568,119 @@
      },
      "missing_count": {
       "type": "integer"
+     }
+    }
+   },
+   "TreeEntry": {
+    "type": "object",
+    "required": [
+     "name",
+     "dir",
+     "files",
+     "size"
+    ],
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "dir": {
+      "type": "boolean"
+     },
+     "files": {
+      "type": "integer",
+      "description": "Files below it; 1 for a file"
+     },
+     "size": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "mtime_ns": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   },
+   "Piece": {
+    "type": "object",
+    "required": [
+     "sha256",
+     "size",
+     "segment",
+     "segment_offset"
+    ],
+    "properties": {
+     "sha256": {
+      "$ref": "#/components/schemas/SHA256"
+     },
+     "size": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "segment": {
+      "type": "integer"
+     },
+     "segment_offset": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "repeat": {
+      "type": "boolean",
+      "description": "The same chunk came earlier in this file"
+     },
+     "missing": {
+      "type": "boolean",
+      "description": "The store doesn't have it"
+     }
+    }
+   },
+   "ChunkUser": {
+    "type": "object",
+    "required": [
+     "snapshot",
+     "root",
+     "path"
+    ],
+    "properties": {
+     "snapshot": {
+      "type": "string"
+     },
+     "root": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string",
+      "description": "Empty: the snapshot's own file list"
+     }
+    }
+   },
+   "Segment": {
+    "type": "object",
+    "required": [
+     "id",
+     "size",
+     "used",
+     "chunks",
+     "active"
+    ],
+    "properties": {
+     "id": {
+      "type": "integer"
+     },
+     "size": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "used": {
+      "type": "integer",
+      "format": "int64",
+      "description": "Bytes of records the index points at"
+     },
+     "chunks": {
+      "type": "integer"
+     },
+     "active": {
+      "type": "boolean",
+      "description": "New data goes here"
      }
     }
    }

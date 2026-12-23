@@ -636,6 +636,26 @@ changes a pattern.
 
 ---
 
+## Triage patterns
+
+### Tee (one record, two places)
+- **Where:** `runlog.NewHandler`.
+- **Why:** the terminal is for now, the file is for later. The code that logs
+  knows about neither.
+
+### Write-ahead note
+- **Where:** `run` in `cmd/doppel/logs.go` writes "command started" first.
+- **Why:** a killed process can't log its own death. A start with no end can.
+
+### Known-answer test data
+- **Where:** `doppel testdata`.
+- **Why:** a ratio alone can't be wrong or right. The generator knows how many
+  bytes are truly new, so the store can be compared with it.
+
+### Marker file
+- **Where:** `.doppel-testdata.json`.
+- **Why:** a tool that overwrites files must know that they are its own.
+
 ## Process patterns
 
 ### Architecture decision records (ADRs)

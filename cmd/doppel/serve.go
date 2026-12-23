@@ -55,7 +55,13 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		*stateDir = filepath.Join(base, "doppel")
 	}
 	// Jobs and API requests share one open store per folder (ADR 0020).
-	stores := shared.New(openShared(slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))))
+	// The server's own problems go to the terminal and the log file.
+	logger, _, err := (&logFlags{level: "warn", format: "text"}).newLogger(stderr, "serve")
+	if err != nil {
+		fmt.Fprintf(stderr, "doppel: %v\n", err)
+		return 1
+	}
+	stores := shared.New(openShared(logger))
 	m, err := jobs.New(*stateDir, func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return run(shared.With(ctx, stores), args, stdout, stderr)
 	})
@@ -91,7 +97,7 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		go metricsSrv.Serve(mln)
 		fmt.Fprintf(stdout, "metrics: http://%s/metrics (anyone who can reach this address can read folder names and sizes)\n", mln.Addr())
 	}
-	srv := &http.Server{Handler: newHandler(m, mt, stores), ReadHeaderTimeout: 5 * time.Second,
+	srv := &http.Server{Handler: newHandler(m, mt, stores), ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError), ReadHeaderTimeout: 5 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }} // ends event streams on Ctrl-C
 	go srv.Serve(ln)
 	fmt.Fprintf(stdout, "doppel UI: http://%s\njob history: %s\nCtrl-C stops the server and any running job\n", ln.Addr(), *stateDir)

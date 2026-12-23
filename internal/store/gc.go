@@ -62,8 +62,8 @@ type Marker func() (map[segment.Fingerprint]struct{}, error)
 // ErrGCRunning means another GC of this store has not finished.
 var ErrGCRunning = errors.New("store: a garbage collection is already running")
 
-// recordHeader is what a record takes in the log besides its data.
-const recordHeader = 44
+// RecordHeader is what a record takes in the log besides its data.
+const RecordHeader = 44
 
 // segUse is what the index says about one segment.
 type segUse struct {
@@ -135,7 +135,7 @@ func (s *Store) GC(ctx context.Context, mark Marker, opt GCOptions) (GCReport, e
 		}
 		u.entries++
 		if needed {
-			u.live += int64(e.Loc.Length) + recordHeader
+			u.live += int64(e.Loc.Length) + RecordHeader
 		}
 	}
 	s.idx.Each(func(e index.Entry, _ index.Flags) {
@@ -321,7 +321,7 @@ func (s *Store) GC(ctx context.Context, mark Marker, opt GCOptions) (GCReport, e
 			}
 			moves = append(moves, move{fp, loc, nl})
 			copied++
-			rep.CopiedBytes += int64(len(data)) + recordHeader
+			rep.CopiedBytes += int64(len(data)) + RecordHeader
 			return nil
 		})
 		if err != nil {
