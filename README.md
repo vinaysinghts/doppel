@@ -51,6 +51,8 @@ pasted `#` comments. To allow them, run `setopt interactivecomments` once.
 
 ```bash
 go run ./cmd/dupfind ~/Pictures
+# which zips hold nothing that isn't also outside them? (never deletes)
+go run ./cmd/dupfind -zips ~/Downloads
 go run ./cmd/dupfind -json -min-size 1024 ~/Downloads
 # also print skipped files and ignored hardlinks
 go run ./cmd/dupfind -v ~/

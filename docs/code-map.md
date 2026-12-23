@@ -187,6 +187,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | File | Package | Functions and types | Job |
 | --- | --- | --- | --- |
 | `cmd/dupfind/main.go` | `main` | `main`, `run` | Find identical files; flags, signals, output |
+| `cmd/dupfind/zips.go` | `main` | `checkZips` | `-zips` report: covered, not covered, could not check (ADR 0018) |
 | `cmd/chunkstat/main.go` | `main` | `main`, `run` | Measure whole-file vs chunk dedupe |
 | `cmd/doppel/main.go` | `main` | `main`, `run`, `logFlags`, `addLogFlags`, `newLogger`, `openStore`, `stages`, `stats`, `verify` |
 | `cmd/doppel/ingest.go` | `main` | `job`, `fileResult`, `relPath`, `unchanged`, `ingest`, `phases`, `jobsByIdx`, `printStages`, `ingestFile` | Incremental ingest: skip unchanged files, store the rest, write manifest + snapshot (ADR 0013) |
@@ -218,6 +219,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `internal/store/lock_unix.go`, `lock_other.go` | `store` | `lockDir` | One process per store (`flock`) |
 | `internal/jobs/jobs.go` | `jobs` | `Spec`, `Run`, `Manager`, `Submit`, `dispatch`, `run`, `line`, `Cancel`, `Close`, `Subscribe`, `Observe` | Queue per store, progress from logs, history |
 | `internal/metrics/metrics.go` | `metrics` | `Registry`, `Counter`, `Histogram`, `Set.Gauge`, `Collect`, `Write` | Counters, histograms and the Prometheus text format |
+| `internal/zips/zips.go` | `zips` | `Check`, `Zip.Covered` | Is every file in a zip also outside it? |
 | `internal/manifest/manifest.go` | `manifest` | `Entry`, `Writer`, `NewWriter`, `Add`, `Close`, `Reader`, `NewReader`, `Next`, `ReadAll` | Sorted binary file list: path, metadata, chunk fingerprints |
 | `internal/snapshot/snapshot.go` | `snapshot` | `Snapshot`, `NewID`, `WriteManifest`, `OpenManifest`, `chunkReader`, `Save`, `List`, `Load`, `Latest`, `LiveSet`, `Forget` | Manifest in and out of the store; snapshot JSON as commit point |
 | `internal/corpus/corpus.go` | `corpus` | `Document`, `Text`, `Load`, `parseFile` | Load incident / runbook markdown files |
@@ -364,6 +366,9 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestServeStopsCleanly` | serve_test.go | Ctrl-C ends the server |
 | `TestMetricsFollowRealJobs` | cmd/doppel metrics_test.go | counters equal the jobs' own results; zero before the first event; a missing store is "down", not 0; no job ID in a label |
 | `TestMetricsAddressServesOnlyMetrics` | cmd/doppel metrics_test.go | the extra port offers nothing but /metrics |
+| `TestCoveredAndNot` | zips_test.go | stored and compressed zips covered; one extra file, or one changed byte, is not |
+| `TestZipsDoNotCoverEachOther` | zips_test.go | two zips with the same photo and no copy outside: neither is covered |
+| `TestDoubtMeansNotCovered` | zips_test.go | damaged, cut, locked and fake zips are never covered |
 | `TestTextFormat` | internal/metrics metrics_test.go | exact output, inclusive and cumulative buckets |
 | `TestHostileLabelValues` | internal/metrics metrics_test.go | quotes, newlines and bad UTF-8 in a folder name can't break the scrape |
 | `alerts_test.yml` | deploy/monitoring/prometheus | when each main alert fires, and when it must not (run by promtool) |

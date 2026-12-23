@@ -559,6 +559,15 @@ changes a pattern.
 
 ---
 
+## Safety patterns
+
+### Fail closed
+- **Where:** `zips.Zip.Covered`, GC refusing a partial mark, `-metrics-addr` off.
+- **Why:** when an answer could lead someone to delete data, any doubt means
+  "no". A wrong "no" costs disk space; a wrong "yes" costs photos.
+
+---
+
 ## Process patterns
 
 ### Architecture decision records (ADRs)

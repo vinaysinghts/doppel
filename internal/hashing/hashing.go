@@ -92,30 +92,38 @@ func (x *Hasher) File(ctx context.Context, f scan.File) (string, int64, error) {
 	}
 	defer file.Close()
 
+	sum, total, err := x.Reader(ctx, file)
+	if err == nil {
+		if x.afterRead != nil {
+			x.afterRead()
+		}
+		err = file.Check(total)
+	} else if ctx.Err() == nil {
+		err = fmt.Errorf("hash %s: %w", f.Path, err)
+	}
+	if err != nil {
+		return "", total, err
+	}
+	return sum, total, nil
+}
+
+// Reader returns the hex digest of everything in r and its length. It checks
+// ctx between reads.
+func (x *Hasher) Reader(ctx context.Context, r io.Reader) (string, int64, error) {
 	x.h.Reset()
 	var total int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", total, err
 		}
-		n, err := file.Read(x.buf)
-		if n > 0 {
-			x.h.Write(x.buf[:n]) // hash.Hash.Write never returns an error
-			total += int64(n)
-		}
+		n, err := r.Read(x.buf)
+		x.h.Write(x.buf[:n]) // hash.Hash.Write never returns an error
+		total += int64(n)
 		if err == io.EOF {
-			break
+			return hex.EncodeToString(x.h.Sum(nil)), total, nil
 		}
 		if err != nil {
-			return "", total, fmt.Errorf("hash %s: %w", f.Path, err)
+			return "", total, err
 		}
 	}
-
-	if x.afterRead != nil {
-		x.afterRead()
-	}
-	if err := file.Check(total); err != nil {
-		return "", total, err
-	}
-	return hex.EncodeToString(x.h.Sum(nil)), total, nil
 }

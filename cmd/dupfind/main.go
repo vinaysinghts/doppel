@@ -1,6 +1,9 @@
 // Command dupfind reports files with identical content under a directory.
 //
 //	dupfind [-min-size N] [-workers N] [-hash sha256|blake3] [-json] [-v] <dir>
+//	dupfind -zips [-workers N] [-hash sha256|blake3] [-json] [-v] <dir>
+//
+// -zips reports which zip files hold nothing that isn't also outside them.
 //
 // Ctrl-C stops hashing promptly and exits with status 130.
 package main
@@ -40,11 +43,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	verbose := fl.Bool("v", false, "print per-file errors and ignored hardlinks")
 	workers := fl.Int("workers", 0, "files hashed in parallel (0 = one per CPU)")
 	algoFlag := fl.String("hash", string(hashing.SHA256), "hash algorithm: sha256 or blake3")
+	zipMode := fl.Bool("zips", false, "instead, check which zip files are fully covered by files outside them (ignores -min-size)")
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
 	if fl.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: dupfind [-min-size N] [-workers N] [-hash sha256|blake3] [-json] [-v] <dir>")
+		fmt.Fprintln(stderr, "usage: dupfind [-zips] [-min-size N] [-workers N] [-hash sha256|blake3] [-json] [-v] <dir>")
 		return 2
 	}
 	// Validate once, up front, so a typo fails before any work starts
@@ -55,6 +59,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	root := fl.Arg(0)
+	if *zipMode {
+		return checkZips(ctx, root, algo, *workers, *asJSON, *verbose, stdout, stderr)
+	}
 
 	start := time.Now()
 	sc, err := scan.Walk(root, scan.Options{MinSize: *minSize})
