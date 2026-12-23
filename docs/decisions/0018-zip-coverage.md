@@ -4,16 +4,16 @@
 
 ## Problem
 A real folder of about 197 GiB had 51 GiB of exact duplicate files, but chunk
-dedupe saved about 94 GiB. The likely source of the difference: cloud downloads
-in 2 GB zips, kept beside the extracted photos. `dupfind` compares whole
-files, so it could not say so, and "which zips can I delete?" had no answer.
+dedupe saved about 94 GiB. Beside the photos were 73 GiB of cloud downloads in
+2 GB zips. `dupfind` compares whole files, so it could not relate the two, and
+"which zips can I delete?" had no answer. (All 37 turned out to be covered.)
 
 ## Options
 1. **From chunks:** report how much of each file's chunks appear in other
    files of a snapshot. Fast (reads only the manifest) and works for any
    format. But the chunks at both edges of every photo differ, so a fully
-   covered zip shows about 98%, and nobody should delete on 98%. A compressed
-   zip shows 0% although its contents are all there.
+   covered zip never shows 100%, and nobody should delete on less. How far
+   below depends on how the zip was written (see "Measured").
 2. **From files (chosen):** compare each file inside the zip with the files
    outside it. Exact, handles compressed zips, and can name what is missing.
    Understands only zip.
@@ -30,6 +30,20 @@ files, so it could not say so, and "which zips can I delete?" had no answer.
 - Sizes in a zip are claims, so reading stops one byte past the claimed size
   (zip bombs).
 - It reports and never deletes.
+
+## Measured: how chunks match inside a compressed zip
+All 2102 files in those zips are marked deflated, yet chunks still matched.
+Photos can't be compressed further, so deflate copied them unchanged in "raw
+blocks" of 32 KiB, each behind a 5-byte header (72.6 of 73.0 GiB). A chunk that
+holds no header equals the chunk from the original file; one that spans a
+header doesn't. With random data cut the same way, our 4/16/128 KiB chunks
+match 38%, and 2/8/64 KiB chunks 68%.
+
+38% of 72.6 GiB is about 27 GiB. Chunks saved about 42 GiB beyond whole-file
+dedupe, so about 15 GiB has another source, not yet identified.
+
+An earlier version of this document guessed that the photos were stored
+uncompressed and that a compressed zip would match 0%. Both were wrong.
 
 ## Known limits
 - Content only: names, folders and dates in the zip may differ from outside.
