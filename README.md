@@ -46,38 +46,55 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
 
 ## Run
 
+Copy only the command lines: zsh, the default shell on a Mac, does not accept
+pasted `#` comments. To allow them, run `setopt interactivecomments` once.
+
 ```bash
 go run ./cmd/dupfind ~/Pictures
 go run ./cmd/dupfind -json -min-size 1024 ~/Downloads
-go run ./cmd/dupfind -v ~/   # also print skipped files and ignored hardlinks
-go run ./cmd/dupfind -workers 4 ~/Downloads   # default: one worker per CPU
-go run ./cmd/dupfind -hash blake3 ~/Downloads  # default: sha256
+# also print skipped files and ignored hardlinks
+go run ./cmd/dupfind -v ~/
+# default: one worker per CPU
+go run ./cmd/dupfind -workers 4 ~/Downloads
+# default: sha256
+go run ./cmd/dupfind -hash blake3 ~/Downloads
 ```
 
 ```bash
-go run ./cmd/chunkstat ~/Downloads                    # FastCDC, 16/64/256 KiB
-go run ./cmd/chunkstat -mode fixed ~/Downloads        # fixed 64 KiB chunks
-go run ./cmd/chunkstat -min 2 -avg 8 -max 64 ~/Downloads   # smaller chunks
+# FastCDC, 16/64/256 KiB
+go run ./cmd/chunkstat ~/Downloads
+# fixed 64 KiB chunks
+go run ./cmd/chunkstat -mode fixed ~/Downloads
+# smaller chunks
+go run ./cmd/chunkstat -min 2 -avg 8 -max 64 ~/Downloads
 go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 ```
 
 ```bash
-go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents   # writes real data
-go run ./cmd/doppel serve -store ~/doppel-store     # then open http://127.0.0.1:7420
-curl -s http://127.0.0.1:7420/metrics | grep ^doppel      # while serve runs
-go run ./cmd/doppel serve -store ~/doppel-store -metrics-addr 127.0.0.1:7421   # for the next line, on a Mac
-docker compose -f deploy/monitoring/compose.yml up -d     # Grafana on http://127.0.0.1:3000
+# writes real data
+go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents
+# then open http://127.0.0.1:7420
+go run ./cmd/doppel serve -store ~/doppel-store
+# while serve runs
+curl -s http://127.0.0.1:7420/metrics | grep ^doppel
+# for the next line, on a Mac
+go run ./cmd/doppel serve -store ~/doppel-store -metrics-addr 127.0.0.1:7421
+# Grafana on http://127.0.0.1:3000
+docker compose -f deploy/monitoring/compose.yml up -d
 go run ./cmd/doppel verify -store ~/doppel-store
 go run ./cmd/doppel snapshots -store ~/doppel-store
-go run ./cmd/doppel restore -store ~/doppel-store -to ~/restored     # latest snapshot
+# latest snapshot
+go run ./cmd/doppel restore -store ~/doppel-store -to ~/restored
 go run ./cmd/doppel forget -store ~/doppel-store -keep-last 3
 go run ./cmd/doppel gc -store ~/doppel-store -dry-run
 go run ./cmd/doppel ingest -store ~/doppel-store -cpuprofile cpu.pprof -mutexprofile mutex.pprof ~/Documents
 go tool pprof -top cpu.pprof
 go run ./cmd/doppel ingest -store ~/doppel-store -log-level debug -log-format json -log-file trace.jsonl ~/Documents
-go run ./cmd/segbench -dir ~/doppel-bench   # 1/4/16/64 writers, every Put fsynced
+# 1/4/16/64 writers, every Put fsynced
+go run ./cmd/segbench -dir ~/doppel-bench
 go run ./cmd/triage search "backup failing no space left"
-go run ./cmd/triage eval -v        # recall@1/3/5 and MRR on testdata/triage
+# recall@1/3/5 and MRR on testdata/triage
+go run ./cmd/triage eval -v
 ```
 
 dupfind and chunkstat: Ctrl-C stops promptly, prints how far it got, and exits with
