@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
 	"time"
 
+	"github.com/vinaysinghts/doppel/internal/shared"
 	"github.com/vinaysinghts/doppel/internal/snapshot"
 	"github.com/vinaysinghts/doppel/internal/store"
 	"github.com/vinaysinghts/doppel/internal/units"
@@ -55,7 +57,7 @@ func forget(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func gc(args []string, stdout, stderr io.Writer) int {
+func gc(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fl := flag.NewFlagSet("gc", flag.ContinueOnError)
 	fl.SetOutput(stderr)
 	dir := fl.String("store", "", "store folder")
@@ -80,7 +82,7 @@ func gc(args []string, stdout, stderr io.Writer) int {
 	}
 	defer stopProf()
 
-	s, err := openExisting(*dir, logger, stdout)
+	s, err := openExisting(ctx, *dir, shared.Alone, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
@@ -88,13 +90,13 @@ func gc(args []string, stdout, stderr io.Writer) int {
 	defer s.Close()
 
 	t0 := time.Now()
-	live, nsnap, err := snapshot.LiveSet(s, *dir)
+	live, nsnap, err := snapshot.LiveSet(s.Store, *dir)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: mark failed, nothing deleted: %v\n", err)
 		return 1
 	}
 	mark := time.Since(t0)
-	rep, err := s.GC(live, store.GCOptions{MinGarbage: *minGarbage, DryRun: *dry})
+	rep, err := s.GC(live, store.GCOptions{MinGarbage: *minGarbage, DryRun: *dry, Logger: logger})
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: gc: %v\n", err)
 		return 1

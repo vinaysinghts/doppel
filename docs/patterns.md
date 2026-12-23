@@ -559,6 +559,44 @@ changes a pattern.
 
 ---
 
+## API patterns
+
+### Content-addressed, idempotent writes
+- **Where:** `PUT /v1/stores/{store}/chunks/{sha256}`.
+- **Why:** the name is the hash of the content, so a retry can't do harm.
+  Retries are what makes a network client reliable.
+
+### Optimistic commit
+- **Where:** `createSnapshot` answers 409 with the missing chunks.
+- **Why:** conflicts with GC are rare. Checking at the end is simpler and safer
+  than reserving at the start, which needs sessions, timeouts and cleanup.
+
+### Backpressure, and retry with backoff and jitter
+- **Where:** `Server.body` (503, `Retry-After`), `client.do` in `push.go`.
+- **Why:** a full server that says so stays up; one that queues without limit
+  runs out of memory. Random waits keep clients from coming back in step.
+
+### Contract test
+- **Where:** `TestSpecMatchesRoutes`, `setup` in `api_test.go`.
+- **Why:** a hand-written description drifts from the code unless a test
+  compares them.
+
+## Sharing patterns
+
+### Borrowing with reference counting
+- **Where:** `shared.Stores.Borrow`, `Handle.Release`.
+- **Why:** opening the store is slow and allowed once. The last user closes it.
+
+### Fair read/write lock
+- **Where:** `shared.queueLock`, `jobs.dispatch`.
+- **Why:** first come, first served, so GC can't starve behind backups.
+
+### Semaphore
+- **Where:** `shared.Slot`, `Server.uploads`.
+- **Why:** a buffered channel as a counter caps work in progress over all jobs.
+
+---
+
 ## Safety patterns
 
 ### Fail closed

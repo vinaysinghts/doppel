@@ -493,6 +493,48 @@ flowchart LR
 
 ---
 
+## 16. HTTP API and parallel jobs
+
+[ADR 0020](decisions/0020-parallel-jobs.md), [ADR 0021](decisions/0021-rest-api.md).
+
+```mermaid
+sequenceDiagram
+    participant C as doppel push
+    participant S as server
+    participant G as GC
+    C->>C: cut files into chunks, hash them
+    C->>S: which of these are missing?
+    S-->>C: these 12
+    C->>S: 12 chunks in one request
+    S->>S: hash each, append, one fsync
+    S-->>C: their names
+    opt GC runs now
+        G->>S: nothing refers to the 12 yet: delete
+    end
+    C->>S: file list
+    S->>S: every chunk present?
+    alt some are gone
+        S-->>C: 409 and which ones
+        C->>S: send them, then the list again
+    end
+    S-->>C: 201, snapshot saved
+```
+
+```mermaid
+flowchart LR
+    q["job queue"] -- "backup, restore" --> t
+    q -- "gc, verify" --> a
+    api["API requests"] --> t
+    subgraph sh["shared.Stores"]
+        t["together"] --> l["lock, in order of arrival"]
+        a["alone"] --> l
+        l --> st[("one open store")]
+        sl["one worker slot per CPU,<br/>shared by all jobs"]
+    end
+```
+
+---
+
 ## Open questions (shown nowhere above yet)
 
 - **APFS clones and reflinks** appear as duplicates but share blocks, so deleting one may free little. (Hardlinks: solved in week 2, [ADR 0003](decisions/0003-exclude-hardlinks.md).)

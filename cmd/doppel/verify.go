@@ -11,6 +11,7 @@ import (
 
 	"github.com/vinaysinghts/doppel/internal/pool"
 	"github.com/vinaysinghts/doppel/internal/segment"
+	"github.com/vinaysinghts/doppel/internal/shared"
 	"github.com/vinaysinghts/doppel/internal/snapshot"
 	"github.com/vinaysinghts/doppel/internal/store"
 	"github.com/vinaysinghts/doppel/internal/units"
@@ -55,7 +56,7 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	defer stopProf()
-	s, err := openExisting(*dir, logger, stdout)
+	s, err := openExisting(ctx, *dir, shared.Alone, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
@@ -133,7 +134,7 @@ func verify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	// 2. Every snapshot is restorable: its manifest reads back and every chunk
 	// it lists is indexed at a record found intact above.
-	live, nsnap, err := snapshot.LiveSet(s, *dir)
+	live, nsnap, err := snapshot.LiveSet(s.Store, *dir)
 	if err != nil {
 		// A snapshot whose file list can't be read is lost, however good the
 		// chunks are. Count it, so that the damage alert fires.

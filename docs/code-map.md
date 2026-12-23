@@ -195,6 +195,7 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `cmd/doppel/serve.go` | `main` | `serve`, `guard`, `newHandler`, `events`, `runRequest.spec`, `cleanPath`, `inside`, `readState`, `listFolders` | HTTP API and web UI (ADR 0016) |
 | `cmd/doppel/metrics.go` | `main` | `newServerMetrics`, `JobProgress`, `JobFinished`, `collectStores`, `collectRuntime`, `handler`, `measure` | What doppel reports to Prometheus (ADR 0017) |
 | `cmd/doppel/verify.go` | `main` | `verify` | Check every record in parallel, then every snapshot (ADR 0019) |
+| `cmd/doppel/push.go` | `main` | `push`, `client.do`, `findStore`, `sendFile` | Back up a folder through the API (ADR 0021) |
 | `cmd/doppel/web/` | | `index.html`, `style.css`, `app.js` | The page: sections, dialogs, job details, chunk animation |
 | `cmd/doppel/restore.go` | `main` | `snapshots`, `pickSnapshot`, `restore`, `restoreFile` | List snapshots; restore files verified chunk by chunk | Store a folder as deduplicated chunks; inspect and verify the store |
 | `cmd/doppel/prof.go` | `main` | `profFlags`, `addProfFlags`, `start`, `writeProfile`, `runtimeAttrs` | Profilers behind flags, live pprof server, runtime health numbers (ADR 0012) |
@@ -219,6 +220,8 @@ the store gets it through `store.Options.Logger`. A ticker goroutine logs progre
 | `internal/store/gc.go` | `store` | `GCOptions`, `GCReport`, `GC`, `hook` | Sweep and crash-safe compaction (ADR 0014) |
 | `internal/store/lock_unix.go`, `lock_other.go` | `store` | `lockDir` | One process per store (`flock`) |
 | `internal/jobs/jobs.go` | `jobs` | `Spec`, `Run`, `Manager`, `Submit`, `dispatch`, `run`, `line`, `Cancel`, `Close`, `Subscribe`, `Observe` | Queue per store, progress from logs, history |
+| `internal/api/api.go`, `openapi.json` | `api` | `Routes`, `missing`, `putBulk`, `putChunk`, `createSnapshot`, `listFiles`, `getFile`, `fileReader` | The HTTP API and its description |
+| `internal/shared/shared.go`, `lock.go` | `shared` | `Borrow`, `Release`, `Slot`, `queueLock` | One open store for all jobs and requests (ADR 0020) |
 | `internal/metrics/metrics.go` | `metrics` | `Registry`, `Counter`, `Histogram`, `Set.Gauge`, `Collect`, `Write` | Counters, histograms and the Prometheus text format |
 | `internal/zips/zips.go` | `zips` | `Check`, `Zip.Covered` | Is every file in a zip also outside it? |
 | `internal/segment/check.go` | `segment` | `CheckSegment`, `recordSize`, `nextValid` | Read a segment once, in a small window, and continue after damage |
@@ -376,6 +379,13 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestVerifyFindsLostSegment` | cmd/doppel verify_test.go | a deleted segment file fails verify |
 | `TestCommandsRefuseMissingStore` | cmd/doppel verify_test.go | a mistyped path is an error, and no store is created |
 | `TestLocationHasNoPadding` | segment check_test.go | an index entry stays small |
+| `TestSpecMatchesRoutes` | api_test.go | openapi.json and the server list the same operations |
+| `TestGCBetweenUploadAndSnapshot` | api_test.go | 409 names the deleted chunk; sending it again works |
+| `TestSnapshotRefusesBadLists` | api_test.go | escaping paths, wrong sizes, cut-off lists: refused, no snapshot left |
+| `TestPushAndRestore` | push_test.go | push through an unreliable server restores exactly; the second push sends 0 bytes |
+| `TestParallelBackupsIntoOneStore` | parallel_test.go | 4 backups at once: no chunk stored twice, all restore exactly |
+| `TestBackupsInParallelButNotPastAWaitingGC` | jobs_test.go | later backups queue behind a waiting GC |
+| `TestLockIsFairAndCancelable` | shared_test.go | order of arrival; giving up leaves the lock usable |
 | `TestTextFormat` | internal/metrics metrics_test.go | exact output, inclusive and cumulative buckets |
 | `TestHostileLabelValues` | internal/metrics metrics_test.go | quotes, newlines and bad UTF-8 in a folder name can't break the scrape |
 | `alerts_test.yml` | deploy/monitoring/prometheus | when each main alert fires, and when it must not (run by promtool) |

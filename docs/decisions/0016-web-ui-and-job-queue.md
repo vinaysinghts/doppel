@@ -21,6 +21,9 @@ Jobs run with `-log-format json`; "progress" lines carry raw numbers, and the
 final line becomes the job's result. Anything on the page is also in the log.
 
 ### 3. One queue per store
+*Replaced by [ADR 0020](0020-parallel-jobs.md): backups and restores on one
+store now run in parallel.*
+
 A store is locked by one process at a time (ADR 0014). The server therefore
 holds no store open: each job opens it, works, and closes it, and jobs for one
 store run in order while different stores run side by side. This also keeps GC

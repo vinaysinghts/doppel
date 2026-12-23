@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -17,7 +18,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vinaysinghts/doppel/internal/api"
 	"github.com/vinaysinghts/doppel/internal/jobs"
+	"github.com/vinaysinghts/doppel/internal/shared"
 	"github.com/vinaysinghts/doppel/internal/snapshot"
 	"github.com/vinaysinghts/doppel/internal/store"
 )
@@ -51,7 +54,11 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		*stateDir = filepath.Join(base, "doppel")
 	}
-	m, err := jobs.New(*stateDir, run)
+	// Jobs and API requests share one open store per folder (ADR 0020).
+	stores := shared.New(openShared(slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))))
+	m, err := jobs.New(*stateDir, func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+		return run(shared.With(ctx, stores), args, stdout, stderr)
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
@@ -84,7 +91,7 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		go metricsSrv.Serve(mln)
 		fmt.Fprintf(stdout, "metrics: http://%s/metrics (anyone who can reach this address can read folder names and sizes)\n", mln.Addr())
 	}
-	srv := &http.Server{Handler: newHandler(m, mt), ReadHeaderTimeout: 5 * time.Second,
+	srv := &http.Server{Handler: newHandler(m, mt, stores), ReadHeaderTimeout: 5 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }} // ends event streams on Ctrl-C
 	go srv.Serve(ln)
 	fmt.Fprintf(stdout, "doppel UI: http://%s\njob history: %s\nCtrl-C stops the server and any running job\n", ln.Addr(), *stateDir)
@@ -97,6 +104,7 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if metricsSrv != nil {
 		metricsSrv.Shutdown(stopCtx)
 	}
+	stores.Close()
 	return 0
 }
 
@@ -138,7 +146,7 @@ func guard(next http.Handler) http.Handler {
 
 const eventsRoute = "GET /api/events"
 
-func newHandler(m *jobs.Manager, mt *serverMetrics) http.Handler {
+func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores) http.Handler {
 	web, _ := fs.Sub(webFiles, "web")
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
@@ -199,6 +207,9 @@ func newHandler(m *jobs.Manager, mt *serverMetrics) http.Handler {
 	})
 	mux.HandleFunc("GET /api/folders", listFolders)
 	mux.HandleFunc(eventsRoute, func(w http.ResponseWriter, r *http.Request) { events(m, w, r) })
+	for _, rt := range api.New(stores, func() []string { s, _ := m.Config(); return s }).Routes() {
+		mux.HandleFunc(rt.Method+" "+rt.Path, rt.Handle)
+	}
 	mux.Handle("GET /metrics", mt.handler())
 	return mt.measure(guard(mux))
 }

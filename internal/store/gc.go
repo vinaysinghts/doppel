@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/segment"
@@ -15,6 +16,8 @@ type GCOptions struct {
 	MinGarbage float64
 	// DryRun measures garbage without changing anything.
 	DryRun bool
+	// Logger gets this pass's events; nil means the store's own logger.
+	Logger *slog.Logger
 }
 
 // GCReport says what a pass found and did.
@@ -67,6 +70,10 @@ type move struct {
 func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCReport, error) {
 	start := time.Now()
 	rep := GCReport{LiveChunks: len(live)}
+	logger := opt.Logger
+	if logger == nil {
+		logger = s.logger
+	}
 	s.barrier.Lock() // no batch in flight while we move things
 	defer s.barrier.Unlock()
 
@@ -131,7 +138,7 @@ func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCRepo
 		}
 	}
 	if rep.MissingChunks > 0 {
-		s.logger.Warn("snapshots reference chunks the store doesn't have", "missing", rep.MissingChunks)
+		logger.Warn("snapshots reference chunks the store doesn't have", "missing", rep.MissingChunks)
 	}
 
 	var chosen []segStat
@@ -147,7 +154,7 @@ func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCRepo
 			rep.FreedBytes += st.size
 		}
 		rep.Took = time.Since(start)
-		s.logger.Info("gc dry run", "segments", rep.Segments, "live_bytes", rep.LiveBytes,
+		logger.Info("gc dry run", "segments", rep.Segments, "live_bytes", rep.LiveBytes,
 			"garbage_bytes", rep.GarbageBytes, "compacted", rep.Compacted, "copied_bytes", rep.CopiedBytes,
 			"freed_bytes", rep.FreedBytes, "took", rep.Took)
 		return rep, nil
@@ -156,7 +163,7 @@ func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCRepo
 	if len(chosen) == 0 && len(drop) == 0 {
 		// Nothing to do, so write nothing: no seal, no checkpoint.
 		rep.Took = time.Since(start)
-		s.logger.Info("gc: nothing worth compacting", "segments", rep.Segments, "live_bytes", rep.LiveBytes,
+		logger.Info("gc: nothing worth compacting", "segments", rep.Segments, "live_bytes", rep.LiveBytes,
 			"garbage_bytes", rep.GarbageBytes, "min_garbage", opt.MinGarbage, "took", rep.Took)
 		return rep, nil
 	}
@@ -224,7 +231,7 @@ func (s *Store) GC(live map[segment.Fingerprint]struct{}, opt GCOptions) (GCRepo
 		rep.FreedBytes += st.size
 	}
 	rep.Took = time.Since(start)
-	s.logger.Info("gc finished", "live_chunks", rep.LiveChunks, "live_bytes", rep.LiveBytes, "segments", rep.Segments,
+	logger.Info("gc finished", "live_chunks", rep.LiveChunks, "live_bytes", rep.LiveBytes, "segments", rep.Segments,
 		"garbage_bytes", rep.GarbageBytes, "compacted", rep.Compacted, "copied_bytes", rep.CopiedBytes,
 		"freed_bytes", rep.FreedBytes, "index_dropped", rep.IndexDropped, "took", rep.Took)
 	return rep, nil

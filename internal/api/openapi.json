@@ -1,0 +1,1154 @@
+{
+ "openapi": "3.0.3",
+ "info": {
+  "title": "doppel API",
+  "version": "1.0.0",
+  "license": {
+   "name": "See repository",
+   "url": "https://github.com/vinaysinghts/doppel"
+  },
+  "description": "Back up and restore over HTTP. To back up: cut files into chunks, ask which are missing, send those, then create a snapshot. Chunks are named by the SHA-256 of their bytes, so sending one twice is harmless. The server listens on this machine only."
+ },
+ "servers": [
+  {
+   "url": "http://127.0.0.1:7420"
+  }
+ ],
+ "paths": {
+  "/v1/openapi.json": {
+   "get": {
+    "operationId": "getSpec",
+    "summary": "This description",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores": {
+   "get": {
+    "operationId": "listStores",
+    "summary": "List stores",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "stores"
+         ],
+         "properties": {
+          "stores": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Store"
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores/{store}/chunks/missing": {
+   "post": {
+    "operationId": "findMissing",
+    "summary": "Which of these chunks does the store lack?",
+    "security": [
+     {
+      "clientHeader": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "chunks"
+        ],
+        "properties": {
+         "chunks": {
+          "type": "array",
+          "maxItems": 10000,
+          "items": {
+           "$ref": "#/components/schemas/SHA256"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "missing"
+         ],
+         "properties": {
+          "missing": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/SHA256"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "The body is too large",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores/{store}/chunks": {
+   "post": {
+    "operationId": "putChunks",
+    "summary": "Store many chunks with one disk sync",
+    "description": "The body is a sequence of chunks, each as a 4-byte little-endian length followed by its bytes. At most 16 MiB in total and 4 MiB per chunk. The answer arrives once all are safely on disk. Compare the returned names with what you sent.",
+    "security": [
+     {
+      "clientHeader": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "chunks",
+          "stored"
+         ],
+         "properties": {
+          "chunks": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/SHA256"
+           }
+          },
+          "stored": {
+           "type": "integer",
+           "description": "How many were new"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "The body is too large",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores/{store}/chunks/{sha256}": {
+   "get": {
+    "operationId": "getChunk",
+    "summary": "Read a chunk",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "sha256",
+      "in": "path",
+      "required": true,
+      "description": "SHA-256 of the chunk's bytes",
+      "schema": {
+       "$ref": "#/components/schemas/SHA256"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The chunk",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "206": {
+      "description": "The requested range",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "304": {
+      "description": "Unchanged (If-None-Match)"
+     },
+     "416": {
+      "description": "The range is outside the data"
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "operationId": "putChunk",
+    "summary": "Store one chunk",
+    "description": "Answers once the chunk is safely on disk. Safe to repeat.",
+    "security": [
+     {
+      "clientHeader": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "sha256",
+      "in": "path",
+      "required": true,
+      "description": "SHA-256 of the chunk's bytes",
+      "schema": {
+       "$ref": "#/components/schemas/SHA256"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Stored"
+     },
+     "204": {
+      "description": "The store already had it"
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "413": {
+      "description": "The body is too large",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores/{store}/snapshots": {
+   "get": {
+    "operationId": "listSnapshots",
+    "summary": "List snapshots, newest first",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "root",
+      "in": "query",
+      "description": "Only snapshots of this folder",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "snapshots"
+         ],
+         "properties": {
+          "snapshots": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Snapshot"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "operationId": "createSnapshot",
+    "summary": "Create a snapshot from stored chunks",
+    "description": "The body is a stream of JSON values: first a SnapshotHeader, then one File per file, sorted by path (byte order). Every chunk must already be in the store. Repeating it after a lost answer creates a second, identical snapshot, which costs almost no space.",
+    "security": [
+     {
+      "clientHeader": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/x-ndjson": {
+       "schema": {
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/SnapshotHeader"
+         },
+         {
+          "$ref": "#/components/schemas/File"
+         }
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Created",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Snapshot"
+        }
+       }
+      },
+      "headers": {
+       "Location": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "Some chunks aren't in the store (code missing_chunks). Send them and try again",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores/{store}/snapshots/{snapshot}": {
+   "get": {
+    "operationId": "getSnapshot",
+    "summary": "Read one snapshot",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "snapshot",
+      "in": "path",
+      "required": true,
+      "description": "Snapshot ID",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Snapshot"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores/{store}/snapshots/{snapshot}/files": {
+   "get": {
+    "operationId": "listFiles",
+    "summary": "List a snapshot's files, sorted by path",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "snapshot",
+      "in": "path",
+      "required": true,
+      "description": "Snapshot ID",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "prefix",
+      "in": "query",
+      "description": "Only paths starting with this",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "after",
+      "in": "query",
+      "description": "Only paths after this one; pass the previous answer's next",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "limit",
+      "in": "query",
+      "description": "Files per page",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 10000,
+       "default": 1000
+      }
+     },
+     {
+      "name": "chunks",
+      "in": "query",
+      "description": "Include each file's chunks",
+      "schema": {
+       "type": "boolean",
+       "default": false
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "files"
+         ],
+         "properties": {
+          "files": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/File"
+           }
+          },
+          "next": {
+           "type": "string",
+           "description": "Present if there are more files"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/stores/{store}/snapshots/{snapshot}/files/{path}": {
+   "get": {
+    "operationId": "getFile",
+    "summary": "Download one file",
+    "description": "Every chunk is checked against its fingerprint on the way out. Range requests work, so a broken download can continue. path may contain slashes.",
+    "parameters": [
+     {
+      "name": "store",
+      "in": "path",
+      "required": true,
+      "description": "Store ID from GET /v1/stores",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "snapshot",
+      "in": "path",
+      "required": true,
+      "description": "Snapshot ID",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "path",
+      "in": "path",
+      "required": true,
+      "description": "Path inside the backup",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The file",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "206": {
+      "description": "The requested range",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "304": {
+      "description": "Unchanged (If-None-Match)"
+     },
+     "416": {
+      "description": "The range is outside the data"
+     },
+     "404": {
+      "description": "No such store, chunk, snapshot or file",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "The store is damaged or its disk failed",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Busy. Try again after the seconds in Retry-After",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      },
+      "headers": {
+       "Retry-After": {
+        "schema": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "clientHeader": {
+    "type": "apiKey",
+    "in": "header",
+    "name": "X-Doppel",
+    "description": "Any value. Not a secret: other web pages can't send it, which keeps them from using this API through your browser."
+   }
+  },
+  "schemas": {
+   "SHA256": {
+    "type": "string",
+    "pattern": "^[0-9a-f]{64}$"
+   },
+   "Store": {
+    "type": "object",
+    "required": [
+     "id",
+     "path",
+     "available"
+    ],
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "available": {
+      "type": "boolean"
+     }
+    }
+   },
+   "Snapshot": {
+    "type": "object",
+    "required": [
+     "id",
+     "time",
+     "root",
+     "files",
+     "bytes"
+    ],
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "time": {
+      "type": "string",
+      "format": "date-time"
+     },
+     "root": {
+      "type": "string"
+     },
+     "files": {
+      "type": "integer"
+     },
+     "bytes": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   },
+   "SnapshotHeader": {
+    "type": "object",
+    "required": [
+     "root"
+    ],
+    "properties": {
+     "root": {
+      "type": "string",
+      "description": "Folder that was backed up"
+     },
+     "chunking": {
+      "type": "string",
+      "description": "How the client cut chunks, for information"
+     }
+    }
+   },
+   "File": {
+    "type": "object",
+    "required": [
+     "path",
+     "mode",
+     "size",
+     "mtime_ns"
+    ],
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Relative, with forward slashes"
+     },
+     "mode": {
+      "type": "integer",
+      "description": "Permission bits, 0 to 511"
+     },
+     "size": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "mtime_ns": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "ctime_ns": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "inode": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "chunks": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/SHA256"
+      }
+     }
+    }
+   },
+   "Error": {
+    "type": "object",
+    "required": [
+     "code",
+     "error"
+    ],
+    "properties": {
+     "code": {
+      "type": "string",
+      "enum": [
+       "bad_request",
+       "hash_mismatch",
+       "no_store",
+       "no_chunk",
+       "no_snapshot",
+       "no_file",
+       "missing_chunks",
+       "too_large",
+       "busy",
+       "internal"
+      ]
+     },
+     "error": {
+      "type": "string"
+     },
+     "missing": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/SHA256"
+      }
+     },
+     "missing_count": {
+      "type": "integer"
+     }
+    }
+   }
+  }
+ }
+}

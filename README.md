@@ -40,6 +40,11 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
   [`deploy/monitoring`](deploy/monitoring) starts Prometheus with tested alert
   rules and a Grafana dashboard
   ([ADR 0017](docs/decisions/0017-prometheus-metrics.md)).
+- HTTP API: [`openapi.json`](internal/api/openapi.json) describes it, and
+  `doppel push` uses it to back up a folder through a server, sending only
+  chunks the store lacks
+  ([ADR 0021](docs/decisions/0021-rest-api.md)). Several backups can run into
+  one store at once ([ADR 0020](docs/decisions/0020-parallel-jobs.md)).
 - `cmd/triage` searches past incidents and runbooks, and measures search
   quality on an eval set: the retrieval half of the AI failure-triage
   assistant ([ADR 0008](docs/decisions/0008-triage-assistant-retrieval.md)).
@@ -77,6 +82,10 @@ go run ./cmd/chunkstat -hash blake3 -json ~/Downloads
 go run ./cmd/doppel ingest -store ~/doppel-store ~/Documents
 # then open http://127.0.0.1:7420
 go run ./cmd/doppel serve -store ~/doppel-store
+# while serve runs: back up through its API, twice
+go run ./cmd/doppel push -store ~/doppel-store ~/Pictures
+# the API: list stores, then look around
+curl -s http://127.0.0.1:7420/v1/stores
 # while serve runs
 curl -s http://127.0.0.1:7420/metrics | grep ^doppel
 # for the next line, on a Mac

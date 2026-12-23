@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,16 +16,20 @@ import (
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/jobs"
+	"github.com/vinaysinghts/doppel/internal/shared"
 )
 
 func startUI(t *testing.T) (*httptest.Server, *jobs.Manager) {
 	t.Helper()
-	m, err := jobs.New(t.TempDir(), run)
+	stores := shared.New(openShared(slog.New(slog.DiscardHandler)))
+	m, err := jobs.New(t.TempDir(), func(ctx context.Context, args []string, out, errOut io.Writer) int {
+		return run(shared.With(ctx, stores), args, out, errOut)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(newHandler(m, newServerMetrics(m)))
-	t.Cleanup(func() { m.Close(); srv.CloseClientConnections(); srv.Close() })
+	srv := httptest.NewServer(newHandler(m, newServerMetrics(m), stores))
+	t.Cleanup(func() { m.Close(); srv.CloseClientConnections(); srv.Close(); stores.Close() })
 	return srv, m
 }
 

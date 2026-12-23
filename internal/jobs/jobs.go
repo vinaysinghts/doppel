@@ -382,21 +382,65 @@ func (m *Manager) Submit(s Spec) (Run, error) {
 	return r.summary(), nil
 }
 
-// dispatch starts every queued job whose store is free. A store is locked by
-// one process at a time (ADR 0014), so its jobs run one after another; jobs
-// on different stores run side by side. Called with mu held.
+// maxPerStore is how many jobs run at once on one store. The CPUs are shared
+// anyway (package shared), but each backup also holds its file list in memory.
+const maxPerStore = 4
+
+// conflict reports whether two jobs must not overlap.
+func conflict(a, b Spec) bool {
+	alone := func(s Spec) bool { return s.Kind == GC || s.Kind == Verify }
+	if a.Store == b.Store && (alone(a) || alone(b)) {
+		return true
+	}
+	// A restore changes files: don't let a backup read them, or another
+	// restore write them, at the same time.
+	touch := func(s Spec) string {
+		switch s.Kind {
+		case Ingest:
+			return s.Source
+		case Restore:
+			return s.To
+		}
+		return ""
+	}
+	pa, pb := touch(a), touch(b)
+	return pa != "" && pb != "" && (a.Kind == Restore || b.Kind == Restore) && (within(pa, pb) || within(pb, pa))
+}
+
+func within(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && (rel == "." || filepath.IsLocal(rel))
+}
+
+// dispatch starts every queued job that can run beside the running ones. It
+// also has to wait for conflicting jobs queued before it: otherwise new
+// backups could keep passing a waiting garbage collection forever. Called with
+// mu held.
 func (m *Manager) dispatch() {
-	busy := map[string]bool{}
+	if m.closing {
+		return
+	}
+	var ahead []*Run // running, or queued earlier
+	perStore := map[string]int{}
 	for _, r := range m.runs {
 		if r.Status == Running {
-			busy[r.Spec.Store] = true
+			ahead = append(ahead, r)
+			perStore[r.Spec.Store]++
 		}
 	}
 	for _, r := range m.runs {
-		if r.Status != Queued || busy[r.Spec.Store] || m.closing {
+		if r.Status != Queued {
 			continue
 		}
-		busy[r.Spec.Store] = true
+		wait := perStore[r.Spec.Store] >= maxPerStore
+		for _, a := range ahead {
+			wait = wait || conflict(a.Spec, r.Spec)
+		}
+		ahead = append(ahead, r)
+		perStore[r.Spec.Store]++
+		if wait {
+			continue
+		}
 		ctx, cancel := context.WithCancel(context.Background())
 		now := time.Now()
 		r.Status, r.Started, r.cancel = Running, &now, cancel

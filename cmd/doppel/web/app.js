@@ -90,7 +90,7 @@ function heading(r) { // a job that didn't finish must not read as if it had
 }
 function outcome(r) {
   const x = r.result || {};
-  if (r.status === "queued") return "Waiting for " + base(r.spec.store) + " to be free";
+  if (r.status === "queued") return "Waiting for other jobs on " + base(r.spec.store);
   if (r.status === "running") return phase(r);
   if (r.status === "canceled") return "Stopped";
   if (r.status !== "done") return (r.error || "Failed").replace(" (use -overwrite)", ""); // the form has a checkbox for that
@@ -463,7 +463,7 @@ function chart(r) {
     h("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", role: "img", "aria-label": `Peak ${bytes(max)} per second` }, h("path", { d: area(1), style: "fill:var(--dup);opacity:.85" }), ingest && h("path", { d: area(2), style: "fill:var(--new)" })),
     h("p", { class: "soft" }, ingest && h("span", { class: "key", style: "--c:var(--dup)" }, "Read"), ingest && "\u2002 ", ingest && h("span", { class: "key", style: "--c:var(--new)" }, "New data written"), ingest && "\u2002 ", `Peak ${bytes(max)} per second`));
 }
-const spans = new Set(["took", "open_store", "load_previous", "walk", "read_files", "write_snapshot", "checkpoint", "barrier_wait", "gc_pause_total", "open", "read", "hash", "fsync"]);
+const spans = new Set(["took", "open_store", "load_previous", "walk", "read_files", "write_snapshot", "checkpoint", "snapshot_check", "barrier_wait", "gc_pause_total", "open", "read", "hash", "fsync"]);
 function termLine(l) {
   if (!l.log) return h("span", {}, l.text + "\n");
   let f; try { f = JSON.parse(l.text); } catch { return h("span", {}, l.text + "\n"); }

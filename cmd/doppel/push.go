@@ -1,0 +1,314 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/vinaysinghts/doppel/internal/api"
+	"github.com/vinaysinghts/doppel/internal/chunk"
+	"github.com/vinaysinghts/doppel/internal/pool"
+	"github.com/vinaysinghts/doppel/internal/scan"
+	"github.com/vinaysinghts/doppel/internal/store"
+	"github.com/vinaysinghts/doppel/internal/units"
+)
+
+// pushBatch is how much file data is collected before asking the server what
+// it lacks. Bigger means fewer round trips; each worker holds one in memory.
+const pushBatch = 4 << 20
+
+// client talks to a doppel server.
+type client struct {
+	base string // http://host/v1/stores/ID
+	http *http.Client
+	try  int // attempts for one request
+
+	requests, retries, sent atomic.Int64
+}
+
+// do sends one request, and again if the server is busy or the connection
+// broke. Every call made here can be repeated safely except the last one of a
+// push, and that would only leave a second identical snapshot.
+func (c *client) do(ctx context.Context, method, url, ctype string, body []byte, out any) error {
+	for try := 0; ; try++ {
+		c.requests.Add(1)
+		req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("X-Doppel", "push")
+		if ctype != "" {
+			req.Header.Set("Content-Type", ctype)
+		}
+		err = c.answer(req, out)
+		var refused *api.Error
+		if err == nil || ctx.Err() != nil || try+1 >= c.try || (errors.As(err, &refused) && refused.Code != "busy") {
+			return err
+		}
+		c.retries.Add(1)
+		// Double the wait each time, and add chance, so that many clients
+		// turned away together don't all come back together.
+		wait := time.Duration(200<<try) * time.Millisecond
+		select {
+		case <-time.After(wait/2 + rand.N(wait)):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (c *client) answer(req *http.Request, out any) error {
+	res, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		e := &api.Error{}
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		if json.Unmarshal(b, e) != nil || e.Code == "" {
+			e = &api.Error{Code: "http", Message: fmt.Sprintf("%s: %.200s", res.Status, bytes.TrimSpace(b))}
+			if res.StatusCode >= 500 {
+				e.Code = "busy" // e.g. a proxy in between: worth another try
+			}
+		}
+		return e
+	}
+	if out == nil {
+		_, err = io.Copy(io.Discard, res.Body)
+		return err
+	}
+	return json.NewDecoder(res.Body).Decode(out)
+}
+
+// findStore turns what the user typed, an ID or a folder, into an ID.
+func findStore(ctx context.Context, server, want string) (*client, error) {
+	u, err := url.Parse(server)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("-server %q is not an http:// address", server)
+	}
+	c := &client{try: 1, http: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}}
+	var all struct{ Stores []api.Store }
+	base := strings.TrimSuffix(server, "/") + "/v1/stores"
+	if err := c.do(ctx, "GET", base, "", nil, &all); err != nil {
+		return nil, fmt.Errorf("asking %s for its stores: %w", server, err)
+	}
+	var names []string
+	for _, s := range all.Stores {
+		if s.ID == want || s.Path == want {
+			c.base, c.try = base+"/"+s.ID, 6
+			return c, nil
+		}
+		names = append(names, fmt.Sprintf("  %s  %s", s.ID, s.Path))
+	}
+	return nil, fmt.Errorf("the server has no store %q. It has:\n%s", want, strings.Join(names, "\n"))
+}
+
+type pushed struct {
+	idx  int
+	file api.File
+	err  error
+}
+
+// push backs up a folder through a server's API: only chunks the store lacks
+// travel over the network.
+func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fl := flag.NewFlagSet("push", flag.ContinueOnError)
+	fl.SetOutput(stderr)
+	server := fl.String("server", "http://127.0.0.1:7420", "address of doppel serve")
+	to := fl.String("store", "", "the server's store: its ID or folder")
+	workers := fl.Int("workers", 0, "files sent at once (0 = one per CPU)")
+	if err := fl.Parse(args); err != nil || *to == "" || fl.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: doppel push [-server URL] -store ID|DIR PATH")
+		return 2
+	}
+	die := func(err error) int {
+		if ctx.Err() != nil {
+			fmt.Fprintln(stderr, "doppel: interrupted; no snapshot made. Chunks already sent are kept: run it again to finish.")
+			return 130
+		}
+		fmt.Fprintf(stderr, "doppel: %v\n", err)
+		return 1
+	}
+	root, err := filepath.Abs(fl.Arg(0))
+	if err != nil {
+		return die(err)
+	}
+	if strings.HasPrefix(*to, "/") || strings.HasPrefix(*to, "~") || strings.HasPrefix(*to, ".") {
+		if *to, err = filepath.Abs(*to); err != nil {
+			return die(err)
+		}
+	}
+	start := time.Now()
+	c, err := findStore(ctx, *server, *to)
+	if err != nil {
+		return die(err)
+	}
+	walk, err := scan.Walk(root, scan.Options{})
+	if err != nil {
+		return die(err)
+	}
+	rootIsFile := len(walk.Files) == 1 && walk.Files[0].Path == root
+	jobs := make([]job, 0, len(walk.Files))
+	for _, f := range walk.Files {
+		rel, err := relPath(root, rootIsFile, f.Path)
+		if err != nil {
+			return die(err)
+		}
+		jobs = append(jobs, job{rel: rel, file: f})
+	}
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].rel < jobs[j].rel })
+	for i := range jobs {
+		jobs[i].idx = i
+	}
+
+	params := chunk.Params{Min: 4 << 10, Avg: 16 << 10, Max: 128 << 10} // the same cuts as ingest, or nothing would match
+	var snap api.Snapshot
+	var errs []error
+	var read int64
+	for round := 1; ; round++ {
+		files := make([]*api.File, len(jobs))
+		errs, read = nil, 0
+		err := pool.Run(ctx, jobs, *workers, func() func(context.Context, job) pushed {
+			sp, _ := chunk.NewFastCDC(params)
+			return func(ctx context.Context, j job) pushed {
+				f, err := c.sendFile(ctx, sp, j)
+				return pushed{idx: j.idx, file: f, err: err}
+			}
+		}, func(p pushed) {
+			if p.err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", jobs[p.idx].rel, p.err))
+				return
+			}
+			files[p.idx] = &p.file
+			read += p.file.Size
+		})
+		if err != nil {
+			return die(err)
+		}
+		for _, e := range errs {
+			var broken serverError
+			if errors.As(e, &broken) {
+				return die(e)
+			}
+		}
+		var list bytes.Buffer
+		enc := json.NewEncoder(&list)
+		enc.Encode(map[string]string{"root": root, "chunking": "fastcdc 4/16/128 KiB"})
+		for _, f := range files {
+			if f != nil {
+				enc.Encode(f)
+			}
+		}
+		err = c.do(ctx, "POST", c.base+"/snapshots", "application/x-ndjson", list.Bytes(), &snap)
+		var refused *api.Error
+		if errors.As(err, &refused) && refused.Code == "missing_chunks" && round < 3 {
+			// A garbage collection ran after we asked. Going over the files
+			// again sends exactly what is gone.
+			fmt.Fprintf(stdout, "%d chunks were garbage collected meanwhile; sending them again\n", refused.MissingCount)
+			continue
+		}
+		if err != nil {
+			return die(err)
+		}
+		break
+	}
+	took := time.Since(start)
+	sent := c.sent.Load()
+	fmt.Fprintf(stdout, "read %d files, %s in %s\n", snap.Files, units.Bytes(read), took.Round(time.Millisecond))
+	fmt.Fprintf(stdout, "sent %s in %d requests (%d retries)", units.Bytes(sent), c.requests.Load(), c.retries.Load())
+	if read > 0 {
+		fmt.Fprintf(stdout, "; %.1f%% didn't have to travel", 100*max(0, 1-float64(sent)/float64(read)))
+	}
+	fmt.Fprintf(stdout, "\nsnapshot: %s (%d files)\n", snap.ID, snap.Files)
+	for _, e := range errs {
+		fmt.Fprintf(stderr, "error: not in the snapshot: %v\n", e)
+	}
+	if len(errs)+len(walk.Errors) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// serverError marks a failure of the server or the network, which ends the
+// push. Any other error concerns one file, which is left out and reported.
+type serverError struct{ error }
+
+func (e serverError) Unwrap() error { return e.error }
+
+// sendFile cuts one file into chunks and sends those the store lacks.
+func (c *client) sendFile(ctx context.Context, sp *chunk.Splitter, j job) (api.File, error) {
+	size, mt, ct, ino := j.file.State.Fields()
+	f := api.File{Path: j.rel, Mode: uint32(j.file.Mode.Perm()), Size: size, MTimeNs: mt, CTimeNs: ct, Inode: ino}
+	in, err := scan.OpenStable(j.file)
+	if err != nil {
+		return f, err
+	}
+	defer in.Close()
+	var names []string // of the chunks in this batch, each once
+	data := map[string][]byte{}
+	var held int
+	flush := func() error {
+		if len(names) == 0 {
+			return nil
+		}
+		ask, _ := json.Marshal(map[string]any{"chunks": names})
+		var lack struct{ Missing []string }
+		if err := c.do(ctx, "POST", c.base+"/chunks/missing", "application/json", ask, &lack); err != nil {
+			return serverError{err}
+		}
+		if len(lack.Missing) > 0 {
+			var body []byte
+			for _, n := range lack.Missing {
+				body = binary.LittleEndian.AppendUint32(body, uint32(len(data[n])))
+				body = append(body, data[n]...)
+			}
+			var got struct{ Chunks []string }
+			if err := c.do(ctx, "POST", c.base+"/chunks", "application/octet-stream", body, &got); err != nil {
+				return serverError{err}
+			}
+			if strings.Join(got.Chunks, " ") != strings.Join(lack.Missing, " ") {
+				return serverError{errors.New("the server stored something else than was sent: data was damaged on the way")}
+			}
+			c.sent.Add(int64(len(body)))
+		}
+		names, held = names[:0], 0
+		clear(data)
+		return nil
+	}
+	n, err := sp.Split(in, func(ch chunk.Chunk) error {
+		fp := store.Fingerprint(ch.Data)
+		name := hex.EncodeToString(fp[:])
+		f.Chunks = append(f.Chunks, name)
+		if _, dup := data[name]; !dup {
+			names = append(names, name)
+			data[name] = bytes.Clone(ch.Data)
+			held += len(ch.Data)
+		}
+		if held >= pushBatch {
+			return flush()
+		}
+		return nil
+	})
+	if err == nil {
+		err = flush()
+	}
+	if err != nil {
+		return f, err
+	}
+	return f, in.Check(n)
+}

@@ -228,3 +228,75 @@ func TestSlowSubscriberIsDropped(t *testing.T) {
 		t.Fatalf("received %d events", n)
 	}
 }
+
+func TestWhichJobsRunTogether(t *testing.T) {
+	in := func(src string) Spec { return Spec{Kind: Ingest, Store: "/s", Source: src} }
+	to := func(dst string) Spec { return Spec{Kind: Restore, Store: "/s", To: dst} }
+	gc, verify := Spec{Kind: GC, Store: "/s"}, Spec{Kind: Verify, Store: "/s"}
+	for _, c := range []struct {
+		name string
+		a, b Spec
+		want bool // must not overlap
+	}{
+		{"two backups", in("/docs"), in("/photos"), false},
+		{"backup and restore elsewhere", in("/docs"), to("/tmp/out"), false},
+		{"backup of a folder being restored", in("/docs"), to("/docs"), true},
+		{"backup of a parent of it", in("/home"), to("/home/docs"), true},
+		{"similar name is not a parent", in("/home/doc"), to("/home/docs"), false},
+		{"two restores to one place", to("/out"), to("/out"), true},
+		{"gc and backup", gc, in("/docs"), true},
+		{"verify and backup", verify, in("/docs"), true},
+		{"gc on another store", Spec{Kind: GC, Store: "/other"}, in("/docs"), false},
+	} {
+		if conflict(c.a, c.b) != c.want || conflict(c.b, c.a) != c.want {
+			t.Errorf("%s: want conflict=%v both ways", c.name, c.want)
+		}
+	}
+}
+
+// Backups run side by side, but one that arrives after a waiting GC must queue
+// behind it: otherwise a steady stream of backups would keep GC out forever.
+func TestBackupsInParallelButNotPastAWaitingGC(t *testing.T) {
+	f := newFake()
+	m := newManager(t, t.TempDir(), f.run)
+	defer m.Close()
+	in := func(src string) Spec { return Spec{Kind: Ingest, Store: "/s", Source: src} }
+	a, b := submit(t, m, in("/a")), submit(t, m, in("/b"))
+	<-f.started
+	<-f.started // both running at once
+	gc := submit(t, m, Spec{Kind: GC, Store: "/s"})
+	late := submit(t, m, in("/late"))
+	waitStatus(t, m, late, Queued)
+	f.end <- 0
+	time.Sleep(20 * time.Millisecond)
+	waitStatus(t, m, gc, Queued) // one backup is still running
+	f.end <- 0
+	<-f.started
+	waitStatus(t, m, gc, Running)
+	waitStatus(t, m, late, Queued)
+	f.end <- 0
+	<-f.started
+	f.end <- 0
+	for _, id := range []string{a, b, gc, late} {
+		waitStatus(t, m, id, Done)
+	}
+}
+
+func TestAtMostFourPerStore(t *testing.T) {
+	f := newFake()
+	m := newManager(t, t.TempDir(), f.run)
+	defer m.Close()
+	for i := 0; i < maxPerStore+2; i++ {
+		submit(t, m, Spec{Kind: Ingest, Store: "/s", Source: fmt.Sprintf("/%d", i)})
+	}
+	for i := 0; i < maxPerStore; i++ {
+		<-f.started
+	}
+	select {
+	case <-f.started:
+		t.Fatal("too many jobs at once")
+	case <-time.After(50 * time.Millisecond):
+	}
+	f.end <- 0
+	<-f.started
+}

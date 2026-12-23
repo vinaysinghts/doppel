@@ -16,6 +16,7 @@ import (
 
 	"github.com/vinaysinghts/doppel/internal/manifest"
 	"github.com/vinaysinghts/doppel/internal/pool"
+	"github.com/vinaysinghts/doppel/internal/shared"
 	"github.com/vinaysinghts/doppel/internal/snapshot"
 	"github.com/vinaysinghts/doppel/internal/store"
 	"github.com/vinaysinghts/doppel/internal/units"
@@ -109,14 +110,14 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "doppel: snapshot: %v\n", err)
 		return 1
 	}
-	s, err := openExisting(*dir, logger, stdout)
+	s, err := openExisting(ctx, *dir, shared.Together, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
 	}
 	defer s.Close()
 
-	mr, err := snapshot.OpenManifest(s, snap)
+	mr, err := snapshot.OpenManifest(s.Store, snap)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
@@ -168,7 +169,12 @@ func restore(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	lastLog := start
 	newWorker := func() func(context.Context, manifest.Entry) restoreResult {
 		return func(ctx context.Context, e manifest.Entry) restoreResult {
-			n, err := restoreFile(ctx, s, *to, e, *overwrite)
+			done, err := shared.Slot(ctx)
+			if err != nil {
+				return restoreResult{path: e.Path, err: err}
+			}
+			defer done()
+			n, err := restoreFile(ctx, s.Store, *to, e, *overwrite)
 			return restoreResult{path: e.Path, bytes: n, err: err}
 		}
 	}

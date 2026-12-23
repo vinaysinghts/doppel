@@ -19,6 +19,7 @@ import (
 	"github.com/vinaysinghts/doppel/internal/pool"
 	"github.com/vinaysinghts/doppel/internal/scan"
 	"github.com/vinaysinghts/doppel/internal/segment"
+	"github.com/vinaysinghts/doppel/internal/shared"
 	"github.com/vinaysinghts/doppel/internal/snapshot"
 	"github.com/vinaysinghts/doppel/internal/store"
 	"github.com/vinaysinghts/doppel/internal/units"
@@ -36,7 +37,7 @@ type fileResult struct {
 	path                    string
 	bytes                   int64
 	chunks, newChunks, dups int
-	orphans                 int
+	orphans, shared         int
 	newBytes                int64
 	fps                     []segment.Fingerprint
 	t                       stages
@@ -121,13 +122,15 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	logger.Info("ingest started", "store", *dir, "root", root, "workers", nw, "chunking", chunking, "full", *full)
 
 	t := time.Now()
-	s, err := openStore(*dir, logger, stdout)
+	s, err := openStore(ctx, *dir, shared.Together, logger, stdout)
 	ph.open = time.Since(t)
 	if err != nil {
 		logger.Error("open failed", "err", err)
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
 	}
+	defer s.Close() // for early returns; the normal path closes it below
+	syncsBefore := s.Stats().Log.Syncs
 
 	// The previous snapshot of this root says which files can be skipped.
 	prev := map[string]manifest.Entry{}
@@ -139,7 +142,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	t = time.Now()
 	if havePrev && !*full {
 		t0 := time.Now()
-		mr, err := snapshot.OpenManifest(s, prevSnap)
+		mr, err := snapshot.OpenManifest(s.Store, prevSnap)
 		for err == nil {
 			var e manifest.Entry
 			if e, err = mr.Next(); err == nil {
@@ -159,7 +162,6 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	walkStart := time.Now()
 	walk, err := scan.Walk(root, scan.Options{MinSize: 0}) // empty files are part of a backup too
 	if err != nil {
-		s.Close()
 		logger.Error("walk failed", "err", err)
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
@@ -187,7 +189,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		totalBytes += f.Size
-		if p, ok := prev[rel]; ok && unchanged(s, f, p) {
+		if p, ok := prev[rel]; ok && unchanged(s.Store, f, p) {
 			entries[slot] = &p
 			skipped++
 			skippedBytes += f.Size
@@ -205,7 +207,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	// Progress counters: written by the collector, read by the ticker.
-	var doneFiles, doneBytes, doneNew atomic.Int64
+	var doneFiles, doneBytes, doneNew, doneOrphans atomic.Int64
 	start := time.Now()
 	stopProgress := make(chan struct{})
 	progressDone := make(chan struct{})
@@ -223,7 +225,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				secs := time.Since(start).Seconds()
 				attrs := []any{"files", fmt.Sprintf("%d/%d", files, len(jobs)),
 					"read", units.Bytes(b), "mb_per_s", fmt.Sprintf("%.0f", float64(b)/secs/1e6),
-					"new_bytes", units.Bytes(doneNew.Load()), "orphans", s.Stats().Orphans,
+					"new_bytes", units.Bytes(doneNew.Load()), "orphans", doneOrphans.Load(),
 					slog.Group("raw", "files_done", files, "files_total", len(jobs), "bytes_done", b,
 						"bytes_total", totalBytes-skippedBytes, "bytes_new", doneNew.Load())}
 				logger.Info("progress", append(attrs, runtimeAttrs()...)...)
@@ -236,7 +238,12 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	newWorker := func() func(context.Context, job) fileResult {
 		sp, _ := chunk.NewFastCDC(params) // validated above
 		return func(ctx context.Context, j job) fileResult {
-			r := ingestFile(ctx, s, sp, j.file)
+			done, err := shared.Slot(ctx) // a server's jobs share the CPUs
+			if err != nil {
+				return fileResult{idx: j.idx, path: j.file.Path, err: err}
+			}
+			defer done()
+			r := ingestFile(ctx, s.Store, sp, j.file)
 			r.idx = j.idx
 			return r
 		}
@@ -285,6 +292,8 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		total.dups += r.dups
 		total.newBytes += r.newBytes
 		total.orphans += r.orphans
+		total.shared += r.shared
+		doneOrphans.Add(int64(r.orphans))
 		doneFiles.Add(1)
 		doneBytes.Add(r.bytes)
 		doneNew.Add(r.newBytes)
@@ -308,7 +317,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		now := time.Now()
 		snap = snapshot.Snapshot{ID: snapshot.NewID(now, hex.EncodeToString(id)), Time: now,
 			Root: root, Chunking: chunking}
-		snapErr = snapshot.WriteManifest(s, params, &snap, func(add func(manifest.Entry) error) error {
+		snapErr = snapshot.WriteManifest(s.Store, params, &snap, func(add func(manifest.Entry) error) error {
 			for _, e := range entries {
 				if e == nil {
 					continue
@@ -335,6 +344,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	ph.snapshot = time.Since(t)
 	st := s.Stats()
+	syncs := st.Log.Syncs - syncsBefore // of the store: jobs running beside this one add to it
 	t = time.Now()
 	closeErr := s.Close() // writes the checkpoint
 	ph.close = time.Since(t)
@@ -350,7 +360,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "written: %s new data, %.1f%% of what was read was already stored\n",
 			units.Bytes(total.newBytes), 100*(1-float64(total.newBytes)/float64(total.bytes)))
 	}
-	fmt.Fprintf(stdout, "fsyncs:  %d, orphans: %d, duplicate writes avoided in flight: %d, store now holds %d chunks\n", st.Log.Syncs, st.Orphans, st.Shared, st.Entries)
+	fmt.Fprintf(stdout, "fsyncs:  %d, orphans: %d, duplicate writes avoided in flight: %d, store now holds %d chunks\n", syncs, total.orphans, total.shared, st.Entries)
 	if changed > 0 {
 		fmt.Fprintf(stdout, "changed during ingest (left out of the snapshot): %d files\n", changed)
 	}
@@ -366,7 +376,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	logger.Info("ingest finished", append([]any{"files", len(walk.Files), "read", files, "skipped", skipped,
 		"bytes_read", total.bytes, "new_bytes", total.newBytes, "new_chunks", total.newChunks,
-		"orphans", st.Orphans, "shared_in_flight", st.Shared, "fsyncs", st.Log.Syncs, "snapshot", snap.ID, "errors", len(errs),
+		"orphans", total.orphans, "shared_in_flight", total.shared, "fsyncs", syncs, "snapshot", snap.ID, "errors", len(errs),
 		"took", wall.Round(time.Millisecond), "open_store", ph.open.Round(time.Millisecond),
 		"load_previous", ph.prev.Round(time.Millisecond), "walk", ph.walk.Round(time.Millisecond),
 		"read_files", ph.read.Round(time.Millisecond), "write_snapshot", ph.snapshot.Round(time.Millisecond),
@@ -456,7 +466,7 @@ func ingestFile(ctx context.Context, s *store.Store, sp *chunk.Splitter, f scan.
 	if err := b.Commit(); r.err == nil {
 		r.err = err
 	}
-	r.chunks, r.newChunks, r.dups, r.newBytes, r.orphans = b.Chunks, b.New, b.Dups, b.NewBytes, b.Orphans
+	r.chunks, r.newChunks, r.dups, r.newBytes, r.orphans, r.shared = b.Chunks, b.New, b.Dups, b.NewBytes, b.Orphans, b.Shared
 	r.t.Hash, r.t.Index, r.t.Append, r.t.Fsync = b.HashTime, b.IndexTime, b.AppendTime, b.SyncTime
 	r.t.Read = split - b.HashTime - b.IndexTime - b.AppendTime // what Split spent outside our callback
 	if r.err == nil {

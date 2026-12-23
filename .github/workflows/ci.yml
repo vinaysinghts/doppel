@@ -56,3 +56,9 @@ jobs:
           name: dashboard
           path: dashboard.png
           if-no-files-found: ignore
+
+  api-spec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npx --yes @redocly/cli@1.34.3 lint --extends=minimal internal/api/openapi.json

@@ -5,7 +5,8 @@
 //	doppel snapshots -store DIR
 //	doppel forget    -store DIR (-snapshot ID | -keep-last N)
 //	doppel gc        -store DIR [-min-garbage 0.2] [-dry-run]
-//	doppel serve     [-addr 127.0.0.1:7420] [-store DIR]   web UI and /metrics
+//	doppel serve     [-addr 127.0.0.1:7420] [-store DIR]   web UI, API and /metrics
+//	doppel push      [-server URL] -store ID|DIR PATH   back up through a server's API
 //	doppel stats     -store DIR
 //	doppel verify    -store DIR
 //
@@ -32,9 +33,11 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/segment"
+	"github.com/vinaysinghts/doppel/internal/shared"
 	"github.com/vinaysinghts/doppel/internal/store"
 	"github.com/vinaysinghts/doppel/internal/units"
 )
@@ -47,14 +50,14 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|forget|gc|stats|verify|serve -store DIR [flags]")
+		fmt.Fprintln(stderr, "usage: doppel ingest|restore|snapshots|forget|gc|stats|verify|push|serve -store DIR [flags]")
 		return 2
 	}
 	switch args[0] {
 	case "ingest":
 		return ingest(ctx, args[1:], stdout, stderr)
 	case "stats":
-		return stats(args[1:], stdout, stderr)
+		return stats(ctx, args[1:], stdout, stderr)
 	case "verify":
 		return verify(ctx, args[1:], stdout, stderr)
 	case "restore":
@@ -64,7 +67,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "forget":
 		return forget(args[1:], stdout, stderr)
 	case "gc":
-		return gc(args[1:], stdout, stderr)
+		return gc(ctx, args[1:], stdout, stderr)
+	case "push":
+		return push(ctx, args[1:], stdout, stderr)
 	case "serve":
 		return serve(ctx, args[1:], stdout, stderr)
 	default:
@@ -118,16 +123,54 @@ func (lf *logFlags) newLogger(stderr io.Writer, cmd string) (*slog.Logger, func(
 	return slog.New(h).With("run_id", hex.EncodeToString(id), "cmd", cmd), closeFn, nil
 }
 
+// opened is a store as commands see it: their own, or one shared with the
+// other jobs of a server. Close does the right thing for both.
+type opened struct {
+	*store.Store
+	close func() error
+	once  sync.Once
+}
+
+func (o *opened) Close() error {
+	var err error
+	o.once.Do(func() { err = o.close() })
+	return err
+}
+
 // openExisting is openStore for commands that must not create a store.
-func openExisting(dir string, logger *slog.Logger, stdout io.Writer) (*store.Store, error) {
+func openExisting(ctx context.Context, dir string, mode shared.Mode, logger *slog.Logger, stdout io.Writer) (*opened, error) {
 	if !store.Exists(dir) {
 		return nil, fmt.Errorf("no store in %s (wrong path, or a disk that isn't connected?)", dir)
 	}
-	return openStore(dir, logger, stdout)
+	return openStore(ctx, dir, mode, logger, stdout)
 }
 
-// openStore opens the store and prints how the index was rebuilt.
-func openStore(dir string, logger *slog.Logger, stdout io.Writer) (*store.Store, error) {
+// openShared is how a server opens the stores its jobs share. Events of one
+// job are logged by the job; only the store's own problems go to logger.
+func openShared(logger *slog.Logger) func(string) (*store.Store, store.OpenReport, error) {
+	return func(dir string) (*store.Store, store.OpenReport, error) {
+		return store.Open(dir, store.Options{Logger: logger,
+			ObserveFsync: func(d time.Duration) { fsyncWait.Observe(d.Seconds()) }})
+	}
+}
+
+// openStore opens the store and prints how the index was rebuilt. Under a
+// server it borrows the shared one, waiting if mode requires it.
+func openStore(ctx context.Context, dir string, mode shared.Mode, logger *slog.Logger, stdout io.Writer) (*opened, error) {
+	if set := shared.From(ctx); set != nil {
+		h, err := set.Borrow(ctx, dir, mode, 0)
+		if err != nil {
+			return nil, err
+		}
+		if rep := h.Report; rep != nil {
+			logger.Info("index ready", "checkpoint", rep.Checkpoint, "from_checkpoint", rep.FromCkpt,
+				"replayed", rep.Replayed, "entries", rep.Entries, "took", rep.Took)
+			printOpened(stdout, dir, *rep)
+		} else {
+			fmt.Fprintf(stdout, "%s is already open for another job: %d chunks\n", dir, h.Store.Stats().Entries)
+		}
+		return &opened{Store: h.Store, close: h.Release}, nil
+	}
 	var before runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
@@ -139,13 +182,18 @@ func openStore(dir string, logger *slog.Logger, stdout io.Writer) (*store.Store,
 	var after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&after)
-	fmt.Fprintf(stdout, "opened %s in %s: checkpoint %s, %d entries from it, %d log records replayed\n",
-		dir, rep.Took.Round(time.Millisecond), rep.Checkpoint, rep.FromCkpt, rep.Replayed)
+	printOpened(stdout, dir, rep)
 	if rep.Entries > 0 && after.HeapAlloc > before.HeapAlloc {
 		mem := int64(after.HeapAlloc - before.HeapAlloc)
 		fmt.Fprintf(stdout, "index: %d entries, %s in memory (%.0f bytes/entry)\n", rep.Entries,
 			units.Bytes(mem), float64(mem)/float64(rep.Entries))
 	}
+	return &opened{Store: s, close: s.Close}, nil
+}
+
+func printOpened(stdout io.Writer, dir string, rep store.OpenReport) {
+	fmt.Fprintf(stdout, "opened %s in %s: checkpoint %s, %d entries from it, %d log records replayed\n",
+		dir, rep.Took.Round(time.Millisecond), rep.Checkpoint, rep.FromCkpt, rep.Replayed)
 	if r := rep.Log; r.TruncatedBytes > 0 {
 		fmt.Fprintf(stdout, "log recovery: cut %d bytes from the last segment", r.TruncatedBytes)
 		if r.ValidAfterCut > 0 {
@@ -153,7 +201,6 @@ func openStore(dir string, logger *slog.Logger, stdout io.Writer) (*store.Store,
 		}
 		fmt.Fprintln(stdout)
 	}
-	return s, nil
 }
 
 // stages is where one file's time went. Summed over all files it answers
@@ -193,7 +240,7 @@ func (a stages) rows() []stageRow {
 	}
 }
 
-func stats(args []string, stdout, stderr io.Writer) int {
+func stats(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fl := flag.NewFlagSet("stats", flag.ContinueOnError)
 	fl.SetOutput(stderr)
 	dir := fl.String("store", "", "store folder")
@@ -215,7 +262,7 @@ func stats(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	defer stopProf()
-	s, err := openExisting(*dir, logger, stdout)
+	s, err := openExisting(ctx, *dir, shared.Together, logger, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
