@@ -8,6 +8,7 @@
     "ghcr.io/devcontainers/features/kubectl-helm-minikube:1": {"minikube": "none"}
   },
   "postCreateCommand": "go mod download && go build ./...",
+  "postStartCommand": ".devcontainer/start-docker.sh",
   "customizations": {
     "vscode": {
       "extensions": ["golang.go"]
