@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,6 +40,20 @@ const (
 	maxWait  = 5 * time.Second
 )
 
+// A machine that is gone says nothing: no goodbye, no error, only silence. Go's
+// defaults notice after 9 probes, 15 s apart. These notice after about 11 s.
+var keepAlive = net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, Interval: 2 * time.Second, Count: 3}
+
+// quick limits one attempt of a request that the server answers at once. Probes
+// aren't sent while data waits to be confirmed, so they alone don't suffice.
+// The file lists have no such limit: a big one may take long.
+var quick = 60 * time.Second
+
+func newTransport() *http.Transport {
+	d := &net.Dialer{Timeout: 5 * time.Second, KeepAliveConfig: keepAlive}
+	return &http.Transport{DialContext: d.DialContext, MaxIdleConnsPerHost: 64}
+}
+
 // client talks to a doppel server.
 type client struct {
 	base string // http://host/v1/stores/ID
@@ -56,8 +71,13 @@ type client struct {
 func (c *client) do(ctx context.Context, method, url, ctype string, body []byte, out any) error {
 	for try := 0; ; try++ {
 		c.requests.Add(1)
-		req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+		once, cancel := ctx, func() {}
+		if strings.Contains(url, "/chunks") {
+			once, cancel = context.WithTimeout(ctx, quick)
+		}
+		req, err := http.NewRequestWithContext(once, method, url, bytes.NewReader(body))
 		if err != nil {
+			cancel()
 			return err
 		}
 		req.Header.Set("X-Doppel", "push")
@@ -68,6 +88,7 @@ func (c *client) do(ctx context.Context, method, url, ctype string, body []byte,
 			req.Header.Set("Content-Type", ctype)
 		}
 		err = c.answer(req, out)
+		cancel()
 		var refused *api.Error
 		if err == nil || ctx.Err() != nil || try+1 >= c.try || (errors.As(err, &refused) && refused.Code != "busy") {
 			return err
@@ -114,7 +135,7 @@ func findStore(ctx context.Context, server, auth, want string) (*client, error) 
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("-server %q is not an http:// address", server)
 	}
-	c := &client{try: 1, auth: auth, http: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}}
+	c := &client{try: 1, auth: auth, http: &http.Client{Transport: newTransport()}}
 	var all struct{ Stores []api.Store }
 	base := strings.TrimSuffix(server, "/") + "/v1/stores"
 	if err := c.do(ctx, "GET", base, "", nil, &all); err != nil {

@@ -1,13 +1,13 @@
 {
   // One environment for every machine: Codespaces, Ona, or VS Code locally.
-  // Week 1-2 needs only Go and Docker. Add kind, kubectl, Terraform and Ansible
-  // in weeks 7-8 when the project actually uses them.
+  // deploy/kubernetes/up.sh starts a cluster with doppel in it.
   "name": "doppel",
   "image": "mcr.microsoft.com/devcontainers/go:1-1.24-bookworm",
   "features": {
-    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/kubectl-helm-minikube:1": {"minikube": "none"}
   },
-  "postCreateCommand": "go mod download && go build ./...",
+  "postCreateCommand": "go mod download && go build ./... && go install sigs.k8s.io/kind@v0.30.0",
   "customizations": {
     "vscode": {
       "extensions": ["golang.go"]

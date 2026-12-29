@@ -61,8 +61,13 @@ for _ in $(seq 600); do # until some data has arrived
 done
 [ "$n" -gt 20000000 ] || die "the backup didn't start"
 kubectl delete pod doppel-0 --grace-period=0 --force 2>/dev/null
+killed=$(date +%s)
 [ "$(kubectl get job first -o jsonpath='{.status.succeeded}')" != 1 ] || die "the backup was over before the kill; make the test data bigger"
 out=$(finished first); echo "$out"
+took=$(( $(date +%s) - killed )); echo "finished $took s after the kill"
+# A pod that is gone doesn't close its connections. If this fails, the client
+# waited for a dead one.
+[ $took -lt 75 ] || die "the backup needed $took s after the kill"
 grep -q '(0 retries)' <<<"$out" && die "the backup never noticed: this checked nothing"
 [ "$(kubectl get pods -l app.kubernetes.io/component=backup -o name | wc -l)" = 1 ] || die "the backup needed a second pod"
 kubectl wait --for=condition=ready pod/doppel-0 --timeout 2m >/dev/null

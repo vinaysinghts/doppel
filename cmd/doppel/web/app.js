@@ -535,6 +535,7 @@ function renderHealthLine() {
   const real = S.health, wrong = real.filter((c) => c.level !== "ok");
   const dated = S.plans.filter((p) => !p.practice && !p.muted).length, verified = real.filter((c) => c.level === "ok" && c.title.endsWith("passed verify")).length;
   const text = wrong.length ? (wrong.length > 1 ? `${num(wrong.length)} things need attention. ` : "") + homely(wrong[0].title) + "."
+    : real.length && !dated && !verified ? "Nothing is backed up yet."
     : real.length ? `All good. ${plural(dated, "folder")} backed up within 7 days, ${plural(verified, "store")} verified.` : "Nothing to check yet.";
   const key = text + (wrong[0] ? wrong[0].level : real.length ? "ok" : "");
   if (key === healthKey) return; // don't announce it again

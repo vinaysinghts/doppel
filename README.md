@@ -40,6 +40,9 @@ Every file and function, one run step by step: [docs/code-map.md](docs/code-map.
 
 - Health in the UI: old or missing backups, damage, low disk space, and how
   stores grow ([ADR 0026](docs/decisions/0026-health-in-the-ui.md)).
+- Kubernetes: a Helm chart with scheduled backups of volumes. CI installs it in a
+  real cluster and kills the server in the middle of a backup
+  ([ADR 0028](docs/decisions/0028-kubernetes.md)).
 - Monitoring: `doppel serve` reports Prometheus metrics at `/metrics`.
   [`deploy/monitoring`](deploy/monitoring) starts Prometheus with tested alert
   rules and a Grafana dashboard
@@ -101,6 +104,13 @@ you use; add one made in the terminal with "Add an existing store".
 go run ./cmd/doppel serve
 # the same, with test data, damage and faults to practice on
 go run ./cmd/doppel serve -practice
+```
+
+In a small Kubernetes cluster on your machine or in GitHub Codespaces (needs
+docker, kind, kubectl and helm; Codespaces has them):
+
+```bash
+deploy/kubernetes/up.sh
 ```
 
 Or in the terminal:

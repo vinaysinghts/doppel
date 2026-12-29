@@ -661,6 +661,45 @@ flowchart LR
   st -- "hourly, and after each job" --> tr[("trend.jsonl")] --> charts[trend charts]
 ```
 
+## 21. In a Kubernetes cluster
+
+[ADR 0028](decisions/0028-kubernetes.md).
+
+```mermaid
+flowchart LR
+  subgraph ns["namespace: restricted pods only"]
+    cron[CronJob<br/>every night] --> pod[backup pod<br/>doppel push]
+    src[("application volume<br/>read-only")] --> pod
+    pod -- "token, port 7420" --> svc[Service]
+    svc --> srv["doppel-0<br/>StatefulSet, 1 replica"]
+    srv --> vol[("volume: store,<br/>job history, logs")]
+    sec[Secret: token] -.-> pod
+    sec -.-> srv
+    prom[Prometheus] -- "port 7421" --> svc
+  end
+  you[you] -- "kubectl port-forward" --> svc
+```
+
+What happens when the pod is stopped or lost:
+
+```mermaid
+sequenceDiagram
+  participant K as Kubernetes
+  participant P as doppel-0
+  participant C as backup pod
+  alt stop (upgrade, node drain)
+    K->>P: SIGTERM
+    P->>P: not ready, finish requests, checkpoint
+  else node or pod lost
+    K--xP: gone, says nothing
+    C->>C: silence noticed after about 11 s
+  end
+  K->>P: new pod, same volume
+  P->>P: recovery (ADR 0024)
+  C->>P: tries again: "which chunks do you lack?"
+  Note over C,P: chunks have content addresses,<br/>so sending one twice is harmless
+```
+
 ## Open questions (shown nowhere above yet)
 
 - **APFS clones and reflinks** appear as duplicates but share blocks, so deleting one may free little. (Hardlinks: solved in week 2, [ADR 0003](decisions/0003-exclude-hardlinks.md).)

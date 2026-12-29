@@ -238,6 +238,17 @@ opened ([`store.Open`](../internal/store/store.go#L129)).
 | 3 | `client.sendFile` | Only for the files named in the answer |
 | 4 | `Server.createSnapshot` | `"same"` files take their chunks from the base |
 
+## 3j. In a cluster
+
+| What | Where |
+|---|---|
+| Image: compiler in stage one, only doppel in stage two | `Dockerfile` |
+| Server, volume, probes | `deploy/helm/doppel/templates/statefulset.yaml` |
+| One CronJob per volume | `deploy/helm/doppel/templates/backups.yaml` |
+| Who may connect | `deploy/helm/doppel/templates/networkpolicy.yaml`, `requireToken` (cmd/doppel/token.go) |
+| Stop in order | the end of `serve`, `withProbes` (cmd/doppel/serve.go) |
+| A cluster to try it / the checks in CI | `deploy/kubernetes/up.sh` / `check.sh` |
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |

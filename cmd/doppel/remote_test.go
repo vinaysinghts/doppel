@@ -4,12 +4,16 @@ import (
 	"bufio"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -77,7 +81,7 @@ func TestSIGTERMStopsCleanly(t *testing.T) {
 	if err := cmd.Wait(); err != nil || !strings.Contains(out, "stopped") {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if d := time.Since(start); d > 5*time.Second {
+	if d := time.Since(start); d > 15*time.Second { // net/http waits 5 s for a connection that was opened but not used yet
 		t.Errorf("took %v", d)
 	}
 	// The checkpoint was written, so the next start replays nothing.
@@ -212,5 +216,34 @@ func TestPushSurvivesAKilledServer(t *testing.T) {
 	out := <-done
 	if strings.HasPrefix(out, "FAILED") || strings.Contains(out, "(0 retries)") {
 		t.Fatal(out)
+	}
+}
+
+// A server that goes silent must cost one timeout, not hang the push.
+func TestPushGivesUpOnSilence(t *testing.T) {
+	defer func(d time.Duration) { quick = d }(quick)
+	quick = 300 * time.Millisecond
+	srv, m := startUI(t)
+	st := filepath.Join(t.TempDir(), "st")
+	doppel(t, "ingest", "-store", st, "-log-level", "error", makeTree(t))
+	m.AddStore(st)
+	var asked atomic.Int64
+	target, _ := url.Parse(srv.URL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	rewrite := proxy.Director
+	proxy.Director = func(r *http.Request) { rewrite(r); r.Host = target.Host }
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/chunks") && asked.Add(1) == 1 {
+			io.Copy(io.Discard, r.Body)
+			<-r.Context().Done() // never answers
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer silent.Close()
+	tree := makeTree(t)
+	os.WriteFile(filepath.Join(tree, "new"), []byte("something new"), 0o600)
+	if out, code := pushTo(t, silent.URL, st, tree); code != 0 || !strings.Contains(out, "(1 retries)") {
+		t.Fatalf("exit %d\n%s", code, out)
 	}
 }

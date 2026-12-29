@@ -680,6 +680,32 @@ changes a pattern.
 - **Where:** `.doppel-testdata.json`.
 - **Why:** a tool that overwrites files must know that they are its own.
 
+## Cluster patterns
+
+### Single writer
+- **Where:** StatefulSet with one replica, plus the lock file of the store.
+- **Why:** two writers would overwrite each other's records.
+
+### Graceful shutdown
+- **Where:** the end of `serve`.
+- **Why:** pods are stopped every day. Unready first, then finish, then close.
+
+### Liveness and readiness are different questions
+- **Where:** `withProbes`.
+- **Why:** "broken, restart me" and "busy, wait a moment" need different answers.
+
+### Retry with a budget, on idempotent requests
+- **Where:** `client.do`: 14 tries, backoff with jitter up to 5 s, about 40 s.
+- **Why:** long enough for a pod to be replaced, short enough to report failure.
+
+### Dead peer detection
+- **Where:** `newTransport` and `quick`.
+- **Why:** a lost machine is silent. Only a timeout tells silence from slowness.
+
+### Fail closed
+- **Where:** `serve` refuses to listen for others without a token.
+- **Why:** forgetting a flag must not open the server.
+
 ## Health patterns
 
 ### Level-triggered check
