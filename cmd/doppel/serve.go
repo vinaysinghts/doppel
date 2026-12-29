@@ -358,6 +358,9 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, hub *
 	return mux
 }
 
+// pingEvery must be well below QUIET in app.js.
+const pingEvery = 5 * time.Second
+
 // events streams job updates as server-sent events: one-way, plain HTTP, and
 // the browser reconnects by itself.
 func events(m *jobs.Manager, w http.ResponseWriter, r *http.Request) {
@@ -365,16 +368,21 @@ func events(m *jobs.Manager, w http.ResponseWriter, r *http.Request) {
 	ch, stop := m.Subscribe()
 	defer stop()
 	w.Header().Set("Content-Type", "text/event-stream")
+	// Ask proxies to pass everything on at once. Not all of them do.
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
 	fmt.Fprint(w, "retry: 1000\nevent: hello\ndata: {}\n\n")
 	rc.Flush()
-	ping := time.NewTicker(20 * time.Second) // notice a closed tab even when idle
+	// An event, not a comment, so that the page sees it: silence tells it that the
+	// stream is broken. Also how we notice a closed tab when nothing happens.
+	ping := time.NewTicker(pingEvery)
 	defer ping.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ping.C:
-			fmt.Fprint(w, ": ping\n\n")
+			fmt.Fprint(w, "event: ping\ndata: {}\n\n")
 		case e, ok := <-ch:
 			if !ok {
 				return // too slow: the browser reconnects and re-fetches

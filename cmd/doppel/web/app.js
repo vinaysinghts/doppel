@@ -1033,14 +1033,23 @@ async function load() { // at most one request at a time, and always one after t
       const before = new Set(S.plans.flatMap((p) => p.snapshots.map((s) => p.store + s.id))), first = !S.loaded;
       Object.assign(S, await api("GET", "/api/state"), { loaded: true });
       if (!first) for (const p of S.plans) for (const s of p.snapshots) if (!before.has(p.store + s.id)) fresh.add(p.store + s.id);
+      $("conn").hidden = true;
       render();
     } while (again);
   })();
   if ($("practice").open && !faultData) loading.then(loadFaults, () => {});
   try { await loading; } catch { $("conn").hidden = false; } finally { loading = null; }
 }
+// The stream may be held back by a proxy, or die without a word. The server
+// sends a ping every few seconds, so silence means trouble: then we ask for
+// the news ourselves, and open the stream again now and then.
+const QUIET = 12000, RETRY = 30000;
+let stream = null, heard = 0, opened = 0; // heard is 0 until the stream has proved itself
 function connect() {
-  const es = new EventSource("/api/events");
+  if (stream) stream.close();
+  const es = stream = new EventSource("/api/events");
+  opened = Date.now();
+  for (const t of ["hello", "ping", "state", "run", "line", "sample"]) es.addEventListener(t, () => { heard = Date.now(); });
   es.addEventListener("hello", () => { $("conn").hidden = true; load(); if (drawerRun) openDrawer(drawerRun.id); }); // also after a reconnect: catch up on what was missed
   es.addEventListener("state", load);
   es.addEventListener("run", (e) => {
@@ -1069,8 +1078,22 @@ function connect() {
     (drawerRun.samples ||= []).push(d.sample);
     if (Date.now() > due) { due = Date.now() + 2000; renderDrawer(); }
   });
-  es.onerror = () => { $("conn").hidden = false; if (es.readyState === EventSource.CLOSED) setTimeout(connect, 2000); };
+  es.onerror = () => { heard = 0; if (es.readyState === EventSource.CLOSED) setTimeout(() => es === stream && connect(), 2000); };
 }
+setInterval(async () => {
+  if (document.hidden) return;
+  const quiet = Date.now() - heard > QUIET, waiting = $("joined") && !$("joined").classList.contains("yes");
+  if (!quiet && !waiting) return;
+  if (quiet && Date.now() - opened > RETRY) connect();
+  await load(); // says so if the server can't be reached
+  if (quiet && drawerRun && active(drawerRun)) {
+    try {
+      const r = await api("GET", "/api/runs/" + drawerRun.id);
+      if (drawerRun && drawerRun.id === r.id) { drawerRun = { ...r, watched: drawerRun.watched }; renderDrawer(); }
+    } catch { /* the next round tries again */ }
+  }
+}, 2000);
 setInterval(() => { if (!document.hidden && !document.querySelector("dialog[open]")) render(); }, 60000); // "5 minutes ago" moves on
 setInterval(() => { if (!document.hidden) load(); }, 600000); // backups get old while nothing happens
+load();
 connect();

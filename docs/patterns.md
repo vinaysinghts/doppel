@@ -732,6 +732,12 @@ the client's, so the client decides, even if the server is taken over.
 ### Sequence numbers for exactly-once effect
 **Where:** `Report.Seq`. Sending again is safe, because a number that was taken is ignored.
 
+### Heartbeat with a fallback to polling
+**Where:** `events` in `serve.go`, `connect` in `app.js`. The server sends a ping every 5 s.
+If the page hears nothing for 12 s, it asks for the state every 2 s until the stream is
+back. **Why:** a proxy may hold a stream back, or a connection may die without an error.
+"No news" and "no connection" look the same unless you expect a regular sign of life.
+
 ## Health patterns
 
 ### Level-triggered check
