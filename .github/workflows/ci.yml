@@ -79,6 +79,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: npm install -g @devcontainers/cli
       - run: devcontainer up --workspace-folder .
-      - run: >
-          devcontainer exec --workspace-folder . bash -lc
-          'go version && kind version && kubectl version --client && helm version && docker info >/dev/null && echo all tools work'
+      # What a person in a codespace does, in the same container.
+      - run: devcontainer exec --workspace-folder . bash -lc 'go version && deploy/kubernetes/up.sh && kubectl get pods'
+      - if: failure()
+        run: devcontainer exec --workspace-folder . bash -c 'tail -40 /tmp/dockerd.log; docker ps -a'

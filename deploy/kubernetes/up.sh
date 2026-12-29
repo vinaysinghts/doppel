@@ -20,7 +20,11 @@ if [ -n "$missing" ]; then
   echo "In Codespaces: git pull, then Ctrl+Shift+P, \"Codespaces: Rebuild Container\"." >&2
   exit 1
 fi
-docker info >/dev/null 2>&1 || { echo "Docker is installed but not running." >&2; exit 1; }
+for i in $(seq 60); do # in a new codespace, Docker needs a moment to start
+  docker info >/dev/null 2>&1 && break
+  [ "$i" -lt 60 ] || { echo "Docker is installed but not running:" >&2; docker info >&2; exit 1; }
+  sleep 1
+done
 
 kind get clusters 2>/dev/null | grep -qx doppel || kind create cluster --name doppel --wait 120s
 kubectl config use-context kind-doppel >/dev/null
