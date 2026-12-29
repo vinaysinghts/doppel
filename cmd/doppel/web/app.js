@@ -443,12 +443,18 @@ function connectDialog(got) {
   // codespace's. S.listen is where this request reached the server itself.
   const near = /^(127\.|localhost|\[::1\])/, tunnel = near.test(S.listen) && !near.test(location.hostname);
   const local = near.test(S.listen), at = tunnel ? "http://" + S.listen : location.origin;
+  // A codespace's web address needs a GitHub login, which an agent doesn't have.
+  // Inside the codespace the port is on 127.0.0.1, also when kubectl forwards it.
+  const space = location.hostname.match(/-(\d+)\.app\.github\.dev$/), inside = space && "http://127.0.0.1:" + space[1];
+  const command = space ? "deploy/clients/laptop.sh " + got.name + (space[1] === "7420" ? "" : " " + inside) : "doppel agent -join " + at;
   dialog(h("form", { method: "dialog" }, h("h2", {}, "Connect " + got.name),
     h("ol", { class: "join" },
-      h("li", {}, h("p", {}, `Run this on ${got.name}. It needs the doppel program, nothing else.`), copyable("doppel agent -join " + at, "command")),
+      h("li", {}, h("p", {}, space ? "Run this in a terminal of the codespace, in the repository's folder. It starts a container that plays " + got.name + "." : `Run this on ${got.name}. It needs the doppel program, nothing else.`), copyable(command, "command")),
       h("li", {}, h("p", {}, "Paste this token when it asks. It is shown only now."), copyable(got.token, "token"))),
-    h("p", { class: "soft" }, "It then lets this server read your home folder there. To allow only some folders, add ", h("code", {}, "-allow ~/Documents"), "."),
-    local && h("p", { class: "notice" }, "This address only works on the server's own machine, so for now the client can only be that same machine. For others, start the server with ", h("code", {}, "doppel serve -addr 0.0.0.0:7420 -token-file FILE"), "."),
+    space && h("p", { class: "soft" }, "To back up the codespace's own files instead, run ", h("code", {}, "go run ./cmd/doppel agent -join " + inside), "."),
+    !space && h("p", { class: "soft" }, "If doppel isn't installed there, use a copy of the repository and write ", h("code", {}, "go run ./cmd/doppel"), " instead of ", h("code", {}, "doppel"), "."),
+    !space && h("p", { class: "soft" }, "It then lets this server read your home folder there. To allow only some folders, add ", h("code", {}, "-allow ~/Documents"), "."),
+    local && !space && h("p", { class: "notice" }, "This address only works on the server's own machine, so for now the client can only be that same machine. For others, start the server with ", h("code", {}, "doppel serve -addr 0.0.0.0:7420 -token-file FILE"), "."),
     h("p", { id: "joined", class: "joined", role: "status", "data-client": got.name }, "Waiting for it to connect"),
     h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Close"))));
   renderJoined();
