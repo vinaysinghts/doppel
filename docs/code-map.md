@@ -275,6 +275,26 @@ opened ([`store.Open`](../internal/store/store.go#L129)).
 9. `createSnapshot` writes `Client: clients.Name(ctx)` into the snapshot. From then on
    `readState` lists it under that machine.
 
+## 3m. Live updates in the page
+
+1. `connect` (app.js) opens `/api/events`; `events` (serve.go) sends jobs, changes and a ping
+   every `pingEvery`.
+2. Each message sets `heard`. A `state` message makes `load` fetch `/api/state`.
+3. Every 2 s a timer looks at `heard`. After `QUIET` without a message, or while the page
+   waits for a new client, it calls `load` itself, and after `RETRY` opens a new stream.
+
+## 3n. Containers and how to start them
+
+| Want | Run | File |
+| --- | --- | --- |
+| The codespace itself | opened by GitHub | `.devcontainer/devcontainer.json`, `Dockerfile` |
+| Docker inside the codespace | at every start | `.devcontainer/start-docker.sh` |
+| A container that plays a laptop | `deploy/clients/laptop.sh NAME` | tested by `deploy/clients/check.sh` |
+| A Kubernetes cluster with doppel | `deploy/kubernetes/up.sh` | `Dockerfile`, `deploy/helm/doppel` |
+| Prometheus and Grafana | `docker compose -f deploy/monitoring/compose.yml up -d` | `deploy/monitoring` |
+
+Pictures: [architecture.md, section 23](architecture.md#23-how-it-runs-processes-and-containers).
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |
@@ -291,6 +311,10 @@ opened ([`store.Open`](../internal/store/store.go#L129)).
 | `cmd/doppel/push.go` | `main` | `push`, `client.do`, `findStore`, `sendFile` | Back up a folder through the API (ADR 0021) |
 | `cmd/doppel/agent.go` | `main` | `agent`, `agentRun.loop`, `work`, `backup`, `browseAllowed`, `allowedIn`, `reporter`, `remoteBackup`, `clientPath` | Lets a server browse and back up this machine; the server's side of such a backup (ADR 0029) |
 | `cmd/doppel/token.go` | `main` | `readToken`, `requireToken`, `clientRoutes`, `admitClients` | Who may do what |
+| `internal/practice/practice.go` | `practice` | `Folder`, `Store` | Is this a folder or store made for practice? Only those may be damaged |
+| `internal/runlog/runlog.go` | `runlog` | `Open`, `NewHandler`, `Files`, `Read`, `Bundle` | A log file for each run, for triage later |
+| `cmd/doppel/diskfree_unix.go`, `diskfree_other.go` | `main` | | Free disk space, per operating system |
+| `internal/scan/inode_unix.go`, `inode_other.go`, `state_linux.go`, `state_darwin.go`, `state_other.go` | `scan` | | Inode and change time, per operating system |
 | `internal/clients/clients.go` | `clients` | `Hub`, `Open`, `Add`, `Remove`, `ByToken`, `List`, `Poll`, `Report`, `Do`, `As`, `Name` | The known machines, their tokens, and tasks for their agents |
 | `internal/api/agent.go` | `api` | `nextTask`, `report` | The two routes that only agents use |
 | `cmd/doppel/web/` | | `index.html`, `style.css`, `app.js` | The page: sections, dialogs, job details, chunk animation |
@@ -532,3 +556,4 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `BenchmarkHasherReuse` | hashing_test.go | allocations per hash with a reused buffer |
 | `BenchmarkAlgorithms` | hashing_test.go | SHA-256 vs BLAKE3, same file |
 | `BenchmarkSplit` | chunk_test.go | FastCDC vs fixed splitting speed |
+| `TestDocsMatchTheCode` | docs_test.go | the package diagram has exactly the real imports; every source file and script is in this map |

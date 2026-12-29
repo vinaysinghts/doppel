@@ -7,6 +7,11 @@ For function-level detail (every file, every function, line links), see
 
 | Week | What changed in the architecture |
 | --- | --- |
+| 4 | The page notices a silent event stream and asks for the news itself |
+| 4 | Clients: `doppel agent`, one token per machine, backups grouped by machine (ADR 0029); containers that play laptops (`deploy/clients`) |
+| 4 | Container image, Helm chart, tokens, probes; a codespace that runs all of it (ADR 0028) |
+| 4 | `push` sends only changed files (ADR 0027); health and trends in the UI (ADR 0026); practice mode with faults (ADR 0025); recovery skips damage (ADR 0024); logs and viewer (ADR 0023) |
+| 4 | HTTP API with an OpenAPI contract, jobs side by side on one shared store; metrics, alerts and dashboard (ADR 0017 and later) |
 | 3 | Web UI: `doppel serve`, a job queue per store around the CLI commands (`internal/jobs`), live over SSE (ADR 0016) |
 | 3 | In-flight table: concurrent writers share one record per new chunk, no waiting (`store.claim`, ADR 0015) |
 | 3 | Garbage collection: mark (every snapshot) and sweep, crash-safe segment compaction, store lock (`flock`), `doppel forget` and `gc`; verify checks restorability (ADR 0014) |
@@ -25,105 +30,167 @@ For function-level detail (every file, every function, line links), see
 
 ---
 
-## 1. Where the platform is heading
+## 1. The whole platform
 
-Built parts are solid; planned parts are dashed and grey.
+Built parts are solid; planned parts are dashed and grey. How the parts are started,
+and in which containers, is in [section 23](#23-how-it-runs-processes-and-containers).
 
 ```mermaid
 flowchart LR
-    cli["dupfind CLI<br/>parallel hashing (weeks 1-2)"]
-    chunk["Chunking engine<br/>FastCDC + chunkstat (week 2)"]
-    store["Storage engine<br/>log, index, snapshots, restore, GC built;<br/>B+tree next"]
-    api["S3-style REST API<br/>(weeks 5-6)"]
-    kafka["Kafka<br/>async GC"]
-    redis["Redis<br/>metadata cache"]
-    k8s["Kubernetes operator<br/>(weeks 7-8)"]
-    rag["Triage assistant<br/>BM25 + evals built; embeddings,<br/>LLM, tools next (AI track)"]
+    user["You, in a browser"]
+    subgraph client["another machine"]
+        agent["doppel agent"] --> push["doppel push<br/>FastCDC chunking"]
+    end
+    subgraph server["doppel serve"]
+        ui["UI and jobs"]
+        api["REST API /v1"]
+        store["Storage engine<br/>log, index, snapshots, GC"]
+        met["/metrics"]
+    end
+    disk[("disk")]
+    prom["Prometheus"]
+    graf["Grafana"]
+    triage["cmd/triage<br/>keyword search + evals"]
+    llm["Embeddings, LLM"]
+    repl["Second copy<br/>of the store"]
 
-    cli --> chunk --> store
+    user --> ui
+    agent -- "asks for work" --> api
+    push -- "missing chunks" --> api
+    ui --> store
     api --> store
-    api --> redis
-    store --> kafka --> store
-    k8s -. runs .-> api
-    rag --> api
+    store --> disk
+    prom -- "reads" --> met
+    graf --> prom
+    triage --> llm
+    store --> repl
 
     classDef built fill:#E1F5EE,stroke:#0F6E56,color:#085041
     classDef planned fill:#EFEFEF,stroke:#878787,color:#444444,stroke-dasharray:4 3
-    class cli,chunk built
-    class store,api,kafka,redis,k8s,rag planned
+    class agent,push,ui,api,store,met,prom,graf,triage built
+    class llm,repl planned
 ```
+
+`dupfind`, `chunkstat` and `segbench` are separate small programs from the first weeks.
+Restoring to a client, TLS and a message queue are not built either.
 
 ---
 
 ## 2. Packages and who imports whom
 
 Imports point one way only, from commands down to small leaf packages.
-`dupes` never imports `hashing`: `main` passes the hash function in, so tests
-can swap it for a fake. `pool`, `units`, `chunk`, `segment` and the triage packages import nothing of ours.
+`TestDocsMatchTheCode` compares these arrows with the code, so they can't go stale.
+
+The server and its commands:
 
 ```mermaid
 flowchart TD
-    dupfind["cmd/dupfind"]
-    chunkstatcmd["cmd/chunkstat"]
-    dupes["internal/dupes"]
-    chunkstat["internal/chunkstat"]
-    hashing["internal/hashing"]
-    chunk["internal/chunk<br/>FastCDC, fixed"]
-    pool["internal/pool<br/>generic worker pool"]
-    scan["internal/scan<br/>walk, State, OpenStable"]
-    units["internal/units"]
-    segbench["cmd/segbench"]
-    segment["internal/segment<br/>append-only log, group commit"]
-    triage["cmd/triage"]
-    corpus["internal/corpus"]
-    search["internal/search<br/>BM25"]
-    evalset["internal/evalset"]
-
-    doppelcmd["cmd/doppel<br/>ingest, stats, verify"]
-    storepkg["internal/store<br/>dedupe on write"]
-    indexpkg["internal/index<br/>map + checkpoint"]
-    manifestpkg["internal/manifest<br/>sorted file list"]
-    snapshotpkg["internal/snapshot<br/>commit point"]
-    doppelcmd --> snapshotpkg
-    doppelcmd --> manifestpkg
-    snapshotpkg --> manifestpkg
-    snapshotpkg --> storepkg
-    snapshotpkg --> chunk
-    manifestpkg --> segment
-    doppelcmd --> storepkg
-    doppelcmd --> chunk
-    doppelcmd --> pool
-    doppelcmd --> scan
-    doppelcmd --> units
-    storepkg --> segment
-    storepkg --> indexpkg
-    indexpkg --> segment
+    doppelcmd["cmd/doppel<br/>all commands, UI"]
+    apipkg["internal/api<br/>REST API /v1"]
+    chunkpkg["internal/chunk<br/>FastCDC, fixed"]
     clientspkg["internal/clients<br/>machines, tokens, tasks"]
-    apipkg["internal/api"]
-    doppelcmd --> clientspkg
+    faultspkg["internal/faults<br/>errors on purpose"]
+    indexpkg["internal/index<br/>map + checkpoint"]
+    jobspkg["internal/jobs<br/>job queues"]
+    manifestpkg["internal/manifest<br/>sorted file list"]
+    metricspkg["internal/metrics<br/>Prometheus format"]
+    poolpkg["internal/pool<br/>generic workers"]
+    practicepkg["internal/practice<br/>which stores may break"]
+    runlogpkg["internal/runlog<br/>a log file per run"]
+    scanpkg["internal/scan<br/>walk, file state"]
+    segmentpkg["internal/segment<br/>append-only log"]
+    sharedpkg["internal/shared<br/>one open store, many users"]
+    snapshotpkg["internal/snapshot<br/>commit point"]
+    storepkg["internal/store<br/>dedupe on write, GC"]
+    unitspkg["internal/units"]
     doppelcmd --> apipkg
+    doppelcmd --> chunkpkg
+    doppelcmd --> clientspkg
+    doppelcmd --> faultspkg
+    doppelcmd --> jobspkg
+    doppelcmd --> manifestpkg
+    doppelcmd --> metricspkg
+    doppelcmd --> poolpkg
+    doppelcmd --> practicepkg
+    doppelcmd --> runlogpkg
+    doppelcmd --> scanpkg
+    doppelcmd --> segmentpkg
+    doppelcmd --> sharedpkg
+    doppelcmd --> snapshotpkg
+    doppelcmd --> storepkg
+    doppelcmd --> unitspkg
+    apipkg --> chunkpkg
     apipkg --> clientspkg
+    apipkg --> faultspkg
+    apipkg --> indexpkg
+    apipkg --> manifestpkg
+    apipkg --> practicepkg
+    apipkg --> segmentpkg
+    apipkg --> sharedpkg
+    apipkg --> snapshotpkg
     apipkg --> storepkg
-    segbench --> segment
-    triage --> corpus
-    triage --> search
-    triage --> evalset
-    dupfind --> dupes
-    dupfind --> hashing
-    dupfind --> scan
-    dupfind --> units
-    chunkstatcmd --> chunkstat
-    chunkstatcmd --> chunk
-    chunkstatcmd --> hashing
-    chunkstatcmd --> scan
-    chunkstatcmd --> units
-    dupes --> pool
-    dupes --> scan
-    chunkstat --> chunk
-    chunkstat --> hashing
-    chunkstat --> pool
-    chunkstat --> scan
-    hashing --> scan
+    indexpkg --> faultspkg
+    indexpkg --> segmentpkg
+    manifestpkg --> segmentpkg
+    practicepkg --> snapshotpkg
+    segmentpkg --> faultspkg
+    sharedpkg --> storepkg
+    snapshotpkg --> chunkpkg
+    snapshotpkg --> faultspkg
+    snapshotpkg --> manifestpkg
+    snapshotpkg --> segmentpkg
+    snapshotpkg --> storepkg
+    storepkg --> indexpkg
+    storepkg --> segmentpkg
+```
+
+The other programs. `dupes` never imports `hashing`: `main` passes the hash function in,
+so tests can swap it for a fake.
+
+```mermaid
+flowchart TD
+    chunkstatcmd["cmd/chunkstat"]
+    dupfindcmd["cmd/dupfind"]
+    segbenchcmd["cmd/segbench"]
+    triagecmd["cmd/triage"]
+    chunkpkg["internal/chunk<br/>FastCDC, fixed"]
+    chunkstatpkg["internal/chunkstat"]
+    corpuspkg["internal/corpus"]
+    dupespkg["internal/dupes"]
+    evalsetpkg["internal/evalset"]
+    hashingpkg["internal/hashing"]
+    poolpkg["internal/pool<br/>generic workers"]
+    runlogpkg["internal/runlog<br/>a log file per run"]
+    scanpkg["internal/scan<br/>walk, file state"]
+    searchpkg["internal/search<br/>BM25"]
+    segmentpkg["internal/segment<br/>append-only log"]
+    unitspkg["internal/units"]
+    zipspkg["internal/zips"]
+    chunkstatcmd --> chunkpkg
+    chunkstatcmd --> chunkstatpkg
+    chunkstatcmd --> hashingpkg
+    chunkstatcmd --> scanpkg
+    chunkstatcmd --> unitspkg
+    dupfindcmd --> dupespkg
+    dupfindcmd --> hashingpkg
+    dupfindcmd --> scanpkg
+    dupfindcmd --> unitspkg
+    dupfindcmd --> zipspkg
+    segbenchcmd --> segmentpkg
+    triagecmd --> corpuspkg
+    triagecmd --> evalsetpkg
+    triagecmd --> runlogpkg
+    triagecmd --> searchpkg
+    chunkstatpkg --> chunkpkg
+    chunkstatpkg --> hashingpkg
+    chunkstatpkg --> poolpkg
+    chunkstatpkg --> scanpkg
+    dupespkg --> poolpkg
+    dupespkg --> scanpkg
+    hashingpkg --> scanpkg
+    zipspkg --> hashingpkg
+    zipspkg --> poolpkg
+    zipspkg --> scanpkg
 ```
 
 ---
@@ -488,11 +555,11 @@ flowchart LR
     page["page<br/>(embedded HTML, CSS, JS)"] -- "POST /api/runs" --> guard["guard: loopback Host,<br/>X-Doppel header"]
     guard --> val["validate paths"] --> q["jobs.Manager<br/>one queue per store"]
     q --> cmd["ingest / restore / gc /<br/>verify / forget<br/>(same code as the CLI)"]
-    cmd --> store[("store<br/>flock per job")]
+    cmd --> store[("store, opened once<br/>and shared by all jobs")]
     cmd -- "stdout + JSON logs" --> q
-    q -- "SSE: run, line, sample, state" --> page
+    q -- "SSE: run, line, sample, state,<br/>ping every 5 s" --> page
     q --> hist[("history<br/>runs/*.json")]
-    page -- "GET /api/state" --> ro["sizes, snapshots, checkpoint header<br/>(no lock needed)"]
+    page -- "GET /api/state, after a state event;<br/>every 2 s if the stream is silent" --> ro["sizes, snapshots, checkpoint header<br/>(no lock needed)"]
 ```
 
 ---
@@ -748,6 +815,72 @@ sequenceDiagram
   end
   A->>S: snapshot (client = name of the token)
   A->>S: last report, exit 0
+```
+
+## 23. How it runs: processes and containers
+
+There is **one program**, `doppel`. The first word after it decides its role: `serve`,
+`agent` or `push`. The same program runs in all three setups below.
+
+### On your laptop: no containers needed
+
+```mermaid
+flowchart LR
+  b["browser"] -- "127.0.0.1:7420" --> s["doppel serve<br/>a process"]
+  a["doppel agent<br/>a process, optional"] -- "127.0.0.1:7420" --> s
+  s --> d[("store folder")]
+  subgraph docker["Docker, optional: compose.yml"]
+    p["container prometheus<br/>:9090"]
+    g["container grafana<br/>:3000"] --> p
+  end
+  p -- "host.docker.internal:7421<br/>needs -metrics-addr" --> s
+```
+
+### In a codespace: containers inside a container
+
+The codespace is a container itself (`.devcontainer/Dockerfile`), with its own Docker in it.
+
+```mermaid
+flowchart TB
+  b["your browser"] -- "https://NAME-7420.app.github.dev<br/>GitHub login" --> gh["GitHub's proxy"]
+  subgraph cs["codespace (a container)"]
+    s["doppel serve<br/>127.0.0.1:7420, a process"] --> d[("store folder")]
+    subgraph dk["Docker inside the codespace"]
+      l1["container doppel-laptop-a<br/>own name and files, doppel agent"]
+      l2["container doppel-laptop-b<br/>own name and files, doppel agent"]
+      k["container doppel-control-plane<br/>kind: a whole Kubernetes node"]
+    end
+    l1 -- "127.0.0.1:7420" --> s
+    l2 -- "127.0.0.1:7420" --> s
+  end
+  gh --> s
+```
+
+- **The laptops share the codespace's network** (`--network host`), so 127.0.0.1 is the server
+  for them too. Their files, names and processes are their own.
+- **Their image is plain Debian.** `laptop.sh` builds doppel and mounts it into them, so a
+  new build needs no new image.
+- **The Kubernetes cluster is separate:** it has a server and a store of its own. Both servers
+  want port 7420, so run one at a time.
+
+### In Kubernetes: containers in pods
+
+| Pod | Image | Runs | Lives | Data |
+| --- | --- | --- | --- | --- |
+| `doppel-0` | `doppel` | `doppel serve` | always, 1 replica | own volume at `/data` |
+| `doppel-backup-photos-…` | `doppel` | `doppel push` | minutes, every night | the application's volume, read-only |
+| `make-photos-…` (demo) | `doppel` | `doppel testdata` | once | writes the demo's volume |
+| `prometheus-…`, `grafana-…` (optional) | their own | their own | always | lost with the pod |
+
+Who talks to whom is in [section 21](#21-in-a-kubernetes-cluster). From outside
+the cluster, the only way in is `kubectl port-forward`: then 127.0.0.1:7420 is this server.
+
+### The image
+
+```mermaid
+flowchart LR
+  src["source"] --> b["stage 1: golang<br/>builds one static file"] -- "/doppel" --> f["stage 2: distroless<br/>no shell, user 65532"] --> i["image doppel:dev"]
+  i -- "kind load" --> k["cluster"]
 ```
 
 ## Open questions (shown nowhere above yet)
