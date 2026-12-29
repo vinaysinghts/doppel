@@ -2,12 +2,12 @@
   // One environment for every machine: Codespaces, Ona, or VS Code locally.
   // deploy/kubernetes/up.sh starts a cluster with doppel in it.
   "name": "doppel",
-  "image": "mcr.microsoft.com/devcontainers/go:1-1.24-bookworm",
+  "build": {"dockerfile": "Dockerfile"},
   "features": {
     "ghcr.io/devcontainers/features/docker-in-docker:2": {},
     "ghcr.io/devcontainers/features/kubectl-helm-minikube:1": {"minikube": "none"}
   },
-  "postCreateCommand": "go mod download && go build ./... && go install sigs.k8s.io/kind@v0.30.0",
+  "postCreateCommand": "go mod download && go build ./...",
   "customizations": {
     "vscode": {
       "extensions": ["golang.go"]

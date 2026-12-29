@@ -17,7 +17,7 @@ for tool in docker kind kubectl helm; do
 done
 if [ -n "$missing" ]; then
   echo "Please install first:$missing" >&2
-  echo "In Codespaces: Ctrl+Shift+P, then \"Codespaces: Rebuild Container\"." >&2
+  echo "In Codespaces: git pull, then Ctrl+Shift+P, \"Codespaces: Rebuild Container\"." >&2
   exit 1
 fi
 docker info >/dev/null 2>&1 || { echo "Docker is installed but not running." >&2; exit 1; }
