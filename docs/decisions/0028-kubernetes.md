@@ -62,7 +62,8 @@ Kubernetes token, no outgoing connections. The namespace enforces the
 A backup went on by itself after its server was killed, but took 2 min 21 s. A
 deleted pod doesn't close its connections, it is just silent. Go's keep-alive gives
 up after 9 probes 15 s apart. Now: 3 probes 2 s apart, and at most 60 s for a request
-that should be answered at once. FINISHED_LINE
+that should be answered at once. The same backup now
+takes 12 s, the kill included.
 
 No unit test would have shown this: a killed *process* closes its connections, a
 vanished *machine* doesn't.
