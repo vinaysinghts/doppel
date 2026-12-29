@@ -6,6 +6,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+if ! command -v kind >/dev/null && command -v go >/dev/null; then
+  echo "kind is missing: installing it with go"
+  go install sigs.k8s.io/kind@v0.30.0
+  PATH="$PATH:$(go env GOPATH)/bin"
+fi
+missing=
+for tool in docker kind kubectl helm; do
+  command -v $tool >/dev/null || missing="$missing $tool"
+done
+if [ -n "$missing" ]; then
+  echo "Please install first:$missing" >&2
+  echo "In Codespaces: Ctrl+Shift+P, then \"Codespaces: Rebuild Container\"." >&2
+  exit 1
+fi
+docker info >/dev/null 2>&1 || { echo "Docker is installed but not running." >&2; exit 1; }
+
 kind get clusters 2>/dev/null | grep -qx doppel || kind create cluster --name doppel --wait 120s
 kubectl config use-context kind-doppel >/dev/null
 docker build -t doppel:dev .
