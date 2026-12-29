@@ -249,6 +249,13 @@ opened ([`store.Open`](../internal/store/store.go#L129)).
 | Stop in order | the end of `serve`, `withProbes` (cmd/doppel/serve.go) |
 | A cluster to try it / the checks in CI | `deploy/kubernetes/up.sh` / `check.sh` |
 
+## 3k. Choosing a folder
+
+| You do | Runs | Which uses |
+|---|---|---|
+| Browse | `pickFolder` (app.js) | `browseFolders` (cmd/doppel/serve.go): one folder at a time, on the machine doppel runs on |
+| Type a path | `folderInput` (app.js) | `listFolders`: suggestions while typing |
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |

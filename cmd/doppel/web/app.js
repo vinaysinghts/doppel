@@ -350,7 +350,49 @@ function folderInput(name, value, placeholder) {
   const i = h("input", { type: "text", name, value: value || "", placeholder, list: "folders", autocomplete: "off", spellcheck: "false", autocapitalize: "off", required: true });
   const suggest = async () => { try { $("folders").replaceChildren(...(await api("GET", "/api/folders?path=" + encodeURIComponent(i.value))).map((p) => h("option", { value: p }))); } catch { /* suggestions are optional */ } };
   i.addEventListener("input", suggest); i.addEventListener("focus", suggest);
-  return i;
+  return h("span", { class: "with-browse" }, i, h("button", { type: "button", onclick: () => pickFolder(i, name) }, "Browse"));
+}
+// pickFolder lets the person click through the folders of the machine doppel
+// runs on. The browser's own picker can't do that: it hides real paths.
+function pickFolder(input, name) {
+  const d = $("picker"), isNew = name !== "source" && name !== "path"; // these two must exist
+  let here = "", hidden = false, mine = 0;
+  const where = h("nav", { class: "crumbs", "aria-label": "Folder" }), list = h("ul", { class: "tree folders" }), note = h("p", { class: "soft", role: "status" });
+  const fresh = h("input", { type: "text", spellcheck: "false", autocapitalize: "off", placeholder: "Leave empty to use the folder above" });
+  const choose = () => {
+    const extra = isNew ? fresh.value.trim().replace(/^\/+|\/+$/g, "") : "";
+    input.value = tidy(extra ? here.replace(/\/$/, "") + "/" + extra : here);
+    input.dispatchEvent(new Event("change", { bubbles: true })); d.close(); input.focus();
+  };
+  async function go(path) {
+    const turn = ++mine;
+    let r;
+    try { r = await api("GET", "/api/browse?path=" + encodeURIComponent(path)); } catch (e) { note.textContent = e.message; return; }
+    if (turn !== mine) return;
+    here = r.path;
+    const parts = here.split("/").filter(Boolean);
+    where.replaceChildren(...["", ...parts].flatMap((p, i) => {
+      const label = i ? p : "Computer", at = "/" + parts.slice(0, i).join("/");
+      return i === parts.length ? [h("b", {}, label)] : [h("button", { type: "button", class: "link", onclick: () => go(at) }, label), h("span", { class: "soft" }, " / ")];
+    }));
+    const shown = r.folders.filter((f) => hidden || !f.name.startsWith("."));
+    list.replaceChildren(...shown.map((f) => h("li", {}, h("button", { type: "button", onclick: () => { if (f.store) fresh.value = ""; /* it is the store: no new folder in it */ go(here.replace(/\/$/, "") + "/" + f.name); } },
+      h("svg", { viewBox: "0 0 20 20", "aria-hidden": "true" }, h("path", { d: "M2.5 5.5h5l2 2h8v8.5h-15z" })), h("span", {}, f.name), h("span", { class: "soft r" }, f.store ? "doppel store" : "")))));
+    list.scrollTop = 0;
+    const left = r.folders.length - shown.length;
+    note.textContent = r.error || (r.more ? "Only the first folders are shown. Type the path instead." : shown.length ? (left ? plural(left, "hidden folder") + " not shown" : "") : left ? `Only ${plural(left, "hidden folder")} in here` : "No folders in here");
+  }
+  d.replaceChildren(h("div", {}, h("h2", {}, "Choose a folder"),
+    h("div", { class: "tools-row" }, h("button", { type: "button", onclick: () => go("~") }, "Home"), h("button", { type: "button", onclick: () => go("/") }, "Computer"),
+      h("label", { class: "choice" }, h("input", { type: "checkbox", onchange: (e) => { hidden = e.target.checked; go(here); } }), h("span", {}, "Show hidden folders"))),
+    where, list, note, isNew && h("label", { class: "field" }, h("span", {}, "New folder inside it"), fresh),
+    h("div", { class: "actions" }, h("button", { type: "button", onclick: () => d.close() }, "Cancel"), h("button", { type: "button", class: "primary", onclick: choose }, "Choose this folder"))));
+  fresh.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); choose(); } });
+  d.showModal();
+  go(input.value || "~").then(() => { // a name that doesn't exist yet stays as the new folder
+    const typed = input.value.trim().replace(/^~(?=\/|$)/, S.home || "~"), top = here.replace(/\/$/, "") + "/";
+    if (isNew && typed.startsWith(top)) fresh.value = typed.slice(top.length);
+  });
 }
 function backupDialog() {
   const store = folderInput("store", S.stores.length ? tidy(S.stores[0].path) : "~/doppel-store", "~/doppel-store");
@@ -410,7 +452,7 @@ function restoreDialog(p, snap) {
   });
   f.addEventListener("change", () => {
     const o = f.where.value === "original";
-    elsewhere.hidden = o; target.disabled = o;
+    elsewhere.hidden = o; f.to.disabled = o;
     ok.textContent = o ? "Replace files in " + base(p.source) : "Restore";
   });
 }
@@ -427,7 +469,7 @@ function gcDialog(s) {
 }
 $("new-backup").addEventListener("click", () => backupDialog());
 $("add-store").addEventListener("click", () => form("Add an existing store", [h("label", { class: "field" }, h("span", {}, "Store folder"), folderInput("path", "", "~/doppel-store"))], "Add store", (f) => api("POST", "/api/stores", { path: f.path.value })));
-for (const d of [$("dlg"), $("drawer"), $("view"), $("practice"), $("health")]) d.addEventListener("click", (e) => { if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); } });
+for (const d of [$("dlg"), $("drawer"), $("view"), $("practice"), $("health"), $("picker")]) d.addEventListener("click", (e) => { if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); } });
 
 /* ---------- looking inside ---------- */
 

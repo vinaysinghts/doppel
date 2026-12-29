@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"encoding/json"
@@ -289,6 +290,7 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, pract
 		reply(w, 200, struct{}{})
 	})
 	mux.HandleFunc("GET /api/folders", listFolders)
+	mux.HandleFunc("GET /api/browse", browseFolders)
 	mux.HandleFunc("GET /api/trend", func(w http.ResponseWriter, r *http.Request) {
 		out := []trendPoint{}
 		if mt.trend != nil {
@@ -599,6 +601,63 @@ func readState(m *jobs.Manager) state {
 		st.Stores = append(st.Stores, info)
 	}
 	return st
+}
+
+const maxBrowse = 2000 // folders in one list; nobody scrolls through more
+
+// browseFolders lists the folders in a folder, for the Browse dialog. If the
+// path doesn't exist, it starts at the nearest one above that does: a store
+// that is about to be made has a name, but no folder yet.
+func browseFolders(w http.ResponseWriter, r *http.Request) {
+	type folder struct {
+		Name  string `json:"name"`
+		Store bool   `json:"store"`
+	}
+	dir, err := cleanPath(cmp.Or(r.URL.Query().Get("path"), "~"))
+	if err != nil {
+		replyErr(w, badRequest{err})
+		return
+	}
+	for {
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			break
+		}
+		up := filepath.Dir(dir)
+		if up == dir {
+			break
+		}
+		dir = up
+	}
+	out := struct {
+		Path    string   `json:"path"`
+		Parent  string   `json:"parent"` // "" at the top
+		Folders []folder `json:"folders"`
+		More    bool     `json:"more"`
+		Error   string   `json:"error,omitempty"`
+	}{Path: dir, Folders: []folder{}}
+	if up := filepath.Dir(dir); up != dir {
+		out.Parent = up
+	}
+	entries, err := os.ReadDir(dir) // sorted by name
+	if err != nil {
+		out.Error = "This folder can't be opened: " + errors.Unwrap(err).Error()
+	}
+	for _, e := range entries {
+		isDir := e.IsDir()
+		if e.Type()&os.ModeSymlink != 0 { // e.g. a disk under /Volumes
+			st, err := os.Stat(filepath.Join(dir, e.Name()))
+			isDir = err == nil && st.IsDir()
+		}
+		if !isDir {
+			continue
+		}
+		if len(out.Folders) == maxBrowse {
+			out.More = true
+			break
+		}
+		out.Folders = append(out.Folders, folder{e.Name(), store.Exists(filepath.Join(dir, e.Name()))})
+	}
+	reply(w, 200, out)
 }
 
 // listFolders suggests folders for a half-typed path. Browsers don't reveal

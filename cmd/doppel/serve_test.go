@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -208,5 +209,50 @@ func TestServeStopsCleanly(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve didn't stop")
+	}
+}
+
+func TestBrowseFolders(t *testing.T) {
+	srv, m := startUI(t)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"b/inner", "a", ".hidden"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, "file"), nil, 0o600)
+	os.Symlink(filepath.Join(dir, "b"), filepath.Join(dir, "link"))
+	os.Symlink("/not/there", filepath.Join(dir, "broken"))
+	runJob(t, srv, m, map[string]any{"kind": "ingest", "source": makeTree(t), "store": filepath.Join(dir, "store")})
+
+	list := func(path string) (at string, names []string) {
+		code, out := call(t, srv, "GET", "/api/browse?path="+url.QueryEscape(path), nil)
+		if code != 200 {
+			t.Fatalf("%s: %d %v", path, code, out)
+		}
+		for _, f := range out["folders"].([]any) {
+			n := f.(map[string]any)["name"].(string)
+			if f.(map[string]any)["store"].(bool) {
+				n += "*"
+			}
+			names = append(names, n)
+		}
+		return out["path"].(string), names
+	}
+	if at, got := list(dir); at != dir || strings.Join(got, " ") != ".hidden a b link store*" {
+		t.Errorf("%s: %v", at, got)
+	}
+	// A folder that doesn't exist yet: start at the one it would be in.
+	if at, _ := list(filepath.Join(dir, "a", "new", "deeper")); at != filepath.Join(dir, "a") {
+		t.Errorf("started at %s", at)
+	}
+	if at, _ := list(filepath.Join(dir, "file")); at != dir {
+		t.Errorf("a file: started at %s", at)
+	}
+	if code, _ := call(t, srv, "GET", "/api/browse?path=relative", nil); code != 400 {
+		t.Errorf("relative path: %d", code)
 	}
 }

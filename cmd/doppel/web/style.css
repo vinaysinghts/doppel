@@ -221,6 +221,16 @@ a.button:hover { background: var(--sheet); }
 .trend th { color: var(--soft); }
 .trend td:first-child, .trend th:first-child { text-align: left; }
 
+/* choosing a folder */
+.field > .with-browse { font-weight: 400; }
+.with-browse { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; }
+#picker > div { display: grid; gap: .75rem; }
+.folders { height: min(20rem, 45vh); overflow-y: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); }
+.folders li:first-child button { border-top: 0; }
+.folders button { grid-template-columns: 1.25rem minmax(0, 1fr) auto; padding: .5rem .75rem; }
+.tools-row { display: flex; gap: .5rem 1rem; align-items: center; flex-wrap: wrap; }
+#picker [role=status] { min-height: 1.5em; }
+
 /* practice */
 .steps { list-style: none; margin: 0; padding: 0; counter-reset: step; }
 .steps li { counter-increment: step; display: grid; grid-template-columns: 1.75rem minmax(0, 1fr) 9.5rem; gap: .25rem 1rem; border-top: 1px solid var(--line); padding: 1rem 0; min-height: 7.25rem; align-content: start; }
