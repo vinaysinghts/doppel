@@ -70,3 +70,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: deploy/kubernetes/check.sh
+
+  # The container that Codespaces uses. If it doesn't build, Codespaces starts a
+  # bare one without any of our tools.
+  devcontainer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm install -g @devcontainers/cli
+      - run: devcontainer up --workspace-folder .
+      - run: >
+          devcontainer exec --workspace-folder . bash -lc
+          'go version && kind version && kubectl version --client && helm version && docker info >/dev/null && echo all tools work'
