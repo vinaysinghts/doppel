@@ -3,12 +3,15 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/vinaysinghts/doppel/internal/clients"
 )
 
 // minToken is the shortest token accepted. Nothing slows down guessing, so it
@@ -70,5 +73,48 @@ func requireToken(f *tokenFile, next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+// clientRoutes is all that the token of a client opens. What isn't listed is
+// refused, also what will be added to the API later.
+var clientRoutes = []string{
+	"POST /v1/agent/next",
+	"POST /v1/agent/tasks/{task}/report",
+	"GET /v1/stores",
+	"POST /v1/stores/{store}/chunks/missing",
+	"POST /v1/stores/{store}/chunks",
+	"GET /v1/stores/{store}/snapshots",
+	"POST /v1/stores/{store}/snapshots",
+	"POST /v1/stores/{store}/snapshots/{snapshot}/compare",
+}
+
+// admitClients sends requests with a client's token to h, marked with the
+// client's name, and all others to users.
+func admitClients(hub *clients.Hub, h, users http.Handler) http.Handler {
+	refuse := func(w http.ResponseWriter, status int, code, text string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(map[string]string{"code": code, "error": text})
+	}
+	open := http.NewServeMux()
+	for _, r := range clientRoutes {
+		open.Handle(r, h)
+	}
+	open.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		refuse(w, http.StatusForbidden, "forbidden", "the token of a client can't be used for this")
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !strings.HasPrefix(token, clients.TokenPrefix) {
+			users.ServeHTTP(w, r)
+			return
+		}
+		name, ok := hub.ByToken(token)
+		if !ok {
+			refuse(w, http.StatusUnauthorized, "unauthorized", "the server doesn't know this client (any more)")
+			return
+		}
+		open.ServeHTTP(w, r.WithContext(clients.As(r.Context(), name)))
 	})
 }

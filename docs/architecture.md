@@ -98,6 +98,12 @@ flowchart TD
     storepkg --> segment
     storepkg --> indexpkg
     indexpkg --> segment
+    clientspkg["internal/clients<br/>machines, tokens, tasks"]
+    apipkg["internal/api"]
+    doppelcmd --> clientspkg
+    doppelcmd --> apipkg
+    apipkg --> clientspkg
+    apipkg --> storepkg
     segbench --> segment
     triage --> corpus
     triage --> search
@@ -698,6 +704,50 @@ sequenceDiagram
   P->>P: recovery (ADR 0024)
   C->>P: tries again: "which chunks do you lack?"
   Note over C,P: chunks have content addresses,<br/>so sending one twice is harmless
+```
+
+## 22. Clients and agents
+
+Why: [ADR 0029](decisions/0029-clients-and-agents.md).
+
+```mermaid
+flowchart LR
+  subgraph laptop["client: my-laptop"]
+    A["doppel agent<br/>-allow ~/Documents"] --> P["push"]
+    F[("files")] --> P
+  end
+  subgraph server["doppel serve"]
+    G["admitClients<br/>token → name"] --> API["/v1"]
+    API <--> H["clients.Hub<br/>tasks per client"]
+    J["jobs.Manager"] -->|remote-backup| H
+    UI["UI"] --> J
+    UI -->|browse| H
+    API --> S[("store<br/>log segments")]
+  end
+  A -- "anything for me?" --> G
+  P -- "chunks, file list" --> G
+```
+
+Every arrow between the two machines starts at the client.
+
+```mermaid
+sequenceDiagram
+  participant U as Browser
+  participant S as Server
+  participant A as Agent
+  A->>S: next task? running: []
+  Note over S: holds the question open
+  U->>S: back up ~/Documents of my-laptop
+  S-->>A: task 7: backup
+  A->>S: next task? running: [7]
+  loop while push runs
+    A->>S: chunks
+    A->>S: report 1, 2, 3 …
+    S-->>A: go on, or stop
+    S-->>U: progress
+  end
+  A->>S: snapshot (client = name of the token)
+  A->>S: last report, exit 0
 ```
 
 ## Open questions (shown nowhere above yet)

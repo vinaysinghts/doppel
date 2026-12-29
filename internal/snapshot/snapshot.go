@@ -33,7 +33,8 @@ const dirName = "snapshots"
 type Snapshot struct {
 	ID            string    `json:"id"`
 	Time          time.Time `json:"time"`
-	Root          string    `json:"root"` // absolute path that was backed up
+	Client        string    `json:"client,omitempty"` // machine that Root is on; empty: the one with the store
+	Root          string    `json:"root"`             // absolute path that was backed up
 	Files         int       `json:"files"`
 	Bytes         int64     `json:"bytes"`
 	Chunking      string    `json:"chunking"`
@@ -217,14 +218,15 @@ func Load(storeDir, id string) (Snapshot, error) {
 	return s, nil
 }
 
-// Latest returns the newest snapshot of root, if any.
-func Latest(storeDir, root string) (Snapshot, bool, error) {
+// Latest returns the newest snapshot of root on client, if any. The same path
+// on two machines is two different folders.
+func Latest(storeDir, client, root string) (Snapshot, bool, error) {
 	all, err := List(storeDir)
 	if err != nil {
 		return Snapshot{}, false, err
 	}
 	for i := len(all) - 1; i >= 0; i-- {
-		if all[i].Root == root {
+		if all[i].Client == client && all[i].Root == root {
 			return all[i], true, nil
 		}
 	}

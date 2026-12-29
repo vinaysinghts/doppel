@@ -55,6 +55,21 @@ main { max-width: 76rem; margin: 0 auto; padding: 1.5rem clamp(1rem, 4vw, 2.5rem
 .empty { padding: 1.25rem 0; color: var(--soft); max-width: 60ch; }
 .empty button { margin-top: .75rem; color: var(--ink); display: block; }
 
+/* machines: the server itself and its clients */
+.machine + .machine { margin-top: 2rem; }
+.section-head + #backups .machine:first-child { margin-top: 1rem; }
+.machine-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: .25rem .75rem; align-items: center; padding-bottom: .75rem; border-bottom: 1px solid var(--ink); }
+.machine-head h3 { font-size: 1.125rem; overflow-wrap: anywhere; }
+.machine-head p { font-size: .875rem; }
+.machine .route { border-top: 0; border-bottom: 1px solid var(--line); }
+.machine > .none { color: var(--soft); padding: 1rem 0; }
+.lamp { width: .75rem; height: .75rem; border-radius: 50%; border: 2px solid var(--soft); }
+.lamp.on { background: var(--ink); border-color: var(--ink); }
+.join { margin: 0; padding-left: 1.25rem; display: grid; gap: 1rem; }
+.join p { margin-bottom: .375rem; }
+.joined { border-top: 1px solid var(--line); padding-top: .75rem; color: var(--soft); }
+.joined.yes { color: var(--ink); font-weight: 600; }
+
 /* the dock: always there, always the same height */
 .dock { position: fixed; inset: auto 0 0 0; background: var(--sheet); border-top: 1px solid var(--line); z-index: 4; }
 .dock .track { margin: 0; border-radius: 0; position: absolute; inset: -1px 0 auto; background: none; }
@@ -254,6 +269,8 @@ a.button:hover { background: var(--sheet); }
 .toast { background: var(--ink); color: var(--paper); border-radius: 8px; padding: .625rem 1rem; animation: open .2s ease-out; }
 
 @media (max-width: 52rem) {
+  .machine-head { grid-template-columns: auto minmax(0, 1fr); }
+  .machine-head .actions { grid-column: 1 / -1; justify-content: flex-start; margin-top: .25rem; }
   .health p { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; min-height: 3em; align-content: center; }
   .checks li { grid-template-columns: 1.25rem minmax(0, 1fr); }
   .checks li > button { grid-column: 2; justify-self: start; }

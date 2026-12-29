@@ -706,6 +706,32 @@ changes a pattern.
 - **Where:** `serve` refuses to listen for others without a token.
 - **Why:** forgetting a flag must not open the server.
 
+## Client and agent patterns
+
+### Long polling (inverted connection)
+**Where:** `Hub.Poll`, `agentRun.loop`. The client asks, and the server answers when there
+is work. **Why:** no open port on clients, and it passes routers and proxies.
+
+### Reconciliation (level-triggered delivery)
+**Where:** `Question.Running`, `Hub.Poll`. The agent states what it runs, and the server
+compares that with what should run. **Why:** lost answers and restarts need no code of
+their own. Kubernetes controllers work the same way.
+
+### Identity from the credential
+**Where:** `admitClients`, `clients.Name`. The name comes from the token, never from the
+request. **Why:** a field that the caller fills in proves nothing.
+
+### Allowlist, default deny
+**Where:** `clientRoutes`. **Why:** a route that somebody adds later is closed until it is
+opened on purpose.
+
+### Enforce at the owner of the risk
+**Where:** `allowedIn` in the agent. The server could check `-allow` too, but the files are
+the client's, so the client decides, even if the server is taken over.
+
+### Sequence numbers for exactly-once effect
+**Where:** `Report.Seq`. Sending again is safe, because a number that was taken is ignored.
+
 ## Health patterns
 
 ### Level-triggered check

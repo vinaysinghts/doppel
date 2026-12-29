@@ -23,15 +23,13 @@ import (
 func startUI(t *testing.T) (*httptest.Server, *jobs.Manager) {
 	t.Helper()
 	stores := shared.New(openShared(slog.New(slog.DiscardHandler)))
-	m, err := jobs.New(t.TempDir(), func(ctx context.Context, args []string, out, errOut io.Writer) int {
-		return run(shared.With(ctx, stores), args, out, errOut)
-	})
+	m, hub, err := newManager(t.TempDir(), stores)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mt := newServerMetrics(m)
-	srv := httptest.NewServer(protect(mt, nil, newHandler(m, mt, stores, true)))
-	t.Cleanup(func() { m.Close(); srv.CloseClientConnections(); srv.Close(); stores.Close() })
+	srv := httptest.NewServer(protect(mt, nil, hub, newHandler(m, mt, stores, hub, true)))
+	t.Cleanup(func() { m.Close(); hub.Close(); srv.CloseClientConnections(); srv.Close(); stores.Close() })
 	return srv, m
 }
 

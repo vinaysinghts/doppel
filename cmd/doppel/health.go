@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vinaysinghts/doppel/internal/clients"
 	"github.com/vinaysinghts/doppel/internal/jobs"
 	"github.com/vinaysinghts/doppel/internal/practice"
 	"github.com/vinaysinghts/doppel/internal/units"
@@ -35,6 +36,7 @@ type check struct {
 	Detail string `json:"detail,omitempty"`
 	// What helps, for a button: a job kind, "details" of Run, or "" for nothing.
 	Fix    string `json:"fix,omitempty"`
+	Client string `json:"client,omitempty"`
 	Source string `json:"source,omitempty"`
 	Store  string `json:"store,omitempty"`
 	Run    string `json:"run,omitempty"`
@@ -60,7 +62,7 @@ func checkHealth(st state, now time.Time, fsyncP99 float64) []check {
 	}
 	// The newest finished job per kind and target decides: a later success
 	// settles an earlier failure.
-	type target struct{ kind, source, store string }
+	type target struct{ kind, client, source, store string }
 	seen := map[target]bool{}
 	lastVerify := map[string]*jobs.Run{}
 	lastPass := map[string]time.Time{}
@@ -81,16 +83,17 @@ func checkHealth(st state, now time.Time, fsyncP99 float64) []check {
 			}
 			continue
 		}
-		t := target{r.Spec.Kind, r.Spec.Source, r.Spec.Store}
+		t := target{r.Spec.Kind, r.Spec.Client, r.Spec.Source, r.Spec.Store}
 		s, known := stores[r.Spec.Store]
-		if seen[t] || !known || s.Practice || r.Spec.Kind == jobs.Testdata || r.Spec.Kind == jobs.Damage || practice.Folder(r.Spec.Source) {
+		if seen[t] || !known || s.Practice || r.Spec.Kind == jobs.Testdata || r.Spec.Kind == jobs.Damage || (r.Spec.Client == "" && practice.Folder(r.Spec.Source)) {
 			continue
 		}
 		seen[t] = true
 		if r.Status != jobs.Done && now.Sub(*r.Finished) < maxBackupAge {
-			names := map[string]string{jobs.Ingest: "The last backup of " + r.Spec.Source, jobs.Restore: "The last restore of " + r.Spec.Source,
-				jobs.GC: "The last cleanup of " + r.Spec.Store, jobs.Forget: "Forgetting a snapshot of " + r.Spec.Source}
-			c := check{Level: "warn", Title: names[r.Spec.Kind] + " failed", Detail: r.Error, Fix: "details", Run: r.ID, Store: r.Spec.Store, Source: r.Spec.Source}
+			from := onClient(r.Spec.Source, r.Spec.Client)
+			names := map[string]string{jobs.Ingest: "The last backup of " + from, jobs.Restore: "The last restore of " + from,
+				jobs.GC: "The last cleanup of " + r.Spec.Store, jobs.Forget: "Forgetting a snapshot of " + from}
+			c := check{Level: "warn", Title: names[r.Spec.Kind] + " failed", Detail: r.Error, Fix: "details", Run: r.ID, Store: r.Spec.Store, Client: r.Spec.Client, Source: r.Spec.Source}
 			if r.Status == jobs.Interrupted {
 				c.Title = names[r.Spec.Kind] + " was interrupted"
 			}
@@ -102,19 +105,26 @@ func checkHealth(st state, now time.Time, fsyncP99 float64) []check {
 		if s.Error != "" || p.Practice || s.Path == "" {
 			continue
 		}
-		c := check{Level: "ok", Source: p.Source, Store: p.Store}
+		from := onClient(p.Source, p.Client)
+		c := check{Level: "ok", Client: p.Client, Source: p.Source, Store: p.Store}
 		switch n := len(p.Snapshots); {
 		case p.Muted:
-			c.Title, c.Detail = p.Source+" has no reminder", "You turned it off, so the age of its backup isn't checked."
+			c.Title, c.Detail = from+" has no reminder", "You turned it off, so the age of its backup isn't checked."
 		case n == 0:
-			c.Level, c.Title, c.Fix = "bad", p.Source+" has never been backed up", jobs.Ingest
+			c.Level, c.Title, c.Fix = "bad", from+" has never been backed up", jobs.Ingest
 		default:
 			age := now.Sub(p.Snapshots[n-1].Time)
-			c.Title = p.Source + " is backed up"
+			c.Title = from + " is backed up"
 			if age > maxBackupAge {
 				c.Level, c.Fix = "bad", jobs.Ingest
-				c.Title = fmt.Sprintf("No backup of %s for %s", p.Source, days(age))
-				if _, err := os.Stat(p.Source); err != nil {
+				c.Title = fmt.Sprintf("No backup of %s for %s", from, days(age))
+				if p.Client != "" {
+					if i := slices.IndexFunc(st.Clients, func(c clients.Info) bool { return c.Name == p.Client }); i < 0 {
+						c.Detail, c.Fix = "This client was removed from the server.", ""
+					} else if !st.Clients[i].Online {
+						c.Detail, c.Fix = p.Client+" isn't connected. Start doppel agent on it.", ""
+					}
+				} else if _, err := os.Stat(p.Source); err != nil {
 					c.Detail, c.Fix = "The folder can't be read. Is it on a disk that isn't connected?", ""
 				}
 			}

@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -63,6 +64,7 @@ type client struct {
 
 	requests, retries atomic.Int64
 	sent, lists       atomic.Int64 // bytes of chunks, and of file names and dates
+	fresh, freshBytes atomic.Int64 // chunks the store lacked
 }
 
 // do sends one request, and again if the server is busy or the connection
@@ -168,6 +170,8 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	full := fl.Bool("full", false, "read every file, even ones unchanged since the last snapshot")
 	tokenPath := fl.String("token-file", os.Getenv("DOPPEL_TOKEN_FILE"), "file with the server's token, if it wants one (or set DOPPEL_TOKEN_FILE)")
 	workers := fl.Int("workers", 0, "files sent at once (0 = one per CPU)")
+	every := fl.Duration("progress", 5*time.Second, "log progress this often (0 = off)")
+	lf := addLogFlags(fl)
 	if err := fl.Parse(args); err != nil || *to == "" || fl.NArg() != 1 {
 		fmt.Fprintln(stderr, "usage: doppel push [-server URL] [-token-file FILE] [-full] -store ID|DIR PATH")
 		return 2
@@ -197,14 +201,23 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		auth = "Bearer " + t
 	}
+	logger, closeLog, err := lf.newLogger(stderr, "push")
+	if err != nil {
+		return die(err)
+	}
+	defer closeLog()
 	start := time.Now()
 	c, err := findStore(ctx, *server, auth, *to)
 	if err != nil {
 		return die(err)
 	}
+	logger.Info("ingest started", "store", *to, "root", root, "server", *server)
 	walk, err := scan.Walk(root, scan.Options{})
 	if err != nil {
 		return die(err)
+	}
+	for _, e := range walk.Errors {
+		logger.Warn("walk error", "err", e)
 	}
 	rootIsFile := len(walk.Files) == 1 && walk.Files[0].Path == root
 	jobs := make([]job, 0, len(walk.Files))
@@ -243,6 +256,16 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				files[j.idx] = nil
 			}
 		}
+		var todoBytes int64
+		for _, j := range todo {
+			todoBytes += j.file.Size
+		}
+		logger.Info("walk done", "files", len(jobs), "to_read", len(todo), "round", round)
+		var doneFiles, doneBytes atomic.Int64
+		stopProgress := repeatedly(*every, func() {
+			logger.Info("progress", slog.Group("raw", "files_done", doneFiles.Load(), "files_total", len(todo),
+				"bytes_done", doneBytes.Load(), "bytes_total", todoBytes, "bytes_new", c.freshBytes.Load()))
+		})
 		err := pool.Run(ctx, todo, *workers, func() func(context.Context, job) pushed {
 			sp, _ := chunk.NewFastCDC(params)
 			return func(ctx context.Context, j job) pushed {
@@ -256,7 +279,10 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			}
 			files[p.idx] = &p.file
 			read += p.file.Size
+			doneFiles.Add(1)
+			doneBytes.Add(p.file.Size)
 		})
+		stopProgress()
 		if err != nil {
 			return die(err)
 		}
@@ -266,6 +292,7 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				return die(e)
 			}
 		}
+		logger.Info("files read", "files", len(todo)-len(errs))
 		var list bytes.Buffer
 		enc := json.NewEncoder(&list)
 		enc.Encode(map[string]string{"root": root, "chunking": "fastcdc 4/16/128 KiB", "base": base})
@@ -300,6 +327,9 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "; %.1f%% of what was read didn't have to travel", 100*max(0, 1-float64(sent)/float64(read)))
 	}
 	fmt.Fprintf(stdout, "\nsnapshot: %s (%d files)\n", snap.ID, snap.Files)
+	logger.Info("ingest finished", "files", snap.Files, "read", len(todo), "skipped", len(jobs)-len(todo), "bytes_read", read,
+		"new_bytes", c.freshBytes.Load(), "new_chunks", c.fresh.Load(), "sent_bytes", sent, "list_bytes", c.lists.Load(),
+		"requests", c.requests.Load(), "retries", c.retries.Load(), "snapshot", snap.ID, "errors", len(errs)+len(walk.Errors), "took", took.Round(time.Millisecond))
 	for _, e := range errs {
 		fmt.Fprintf(stderr, "error: not in the snapshot: %v\n", e)
 	}
@@ -307,6 +337,28 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// repeatedly calls fn at an interval, until stop; not at all if d is 0.
+func repeatedly(d time.Duration, fn func()) (stop func()) {
+	if d <= 0 {
+		return func() {}
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(d)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				fn()
+			case <-quit:
+				return
+			}
+		}
+	}()
+	return func() { close(quit); <-done }
 }
 
 func describe(j job) api.File {
@@ -395,6 +447,8 @@ func (c *client) sendFile(ctx context.Context, sp *chunk.Splitter, j job) (api.F
 				return serverError{errors.New("the server stored something else than was sent: data was damaged on the way")}
 			}
 			c.sent.Add(int64(len(body)))
+			c.fresh.Add(int64(len(lack.Missing)))
+			c.freshBytes.Add(int64(len(body) - 4*len(lack.Missing))) // each has its length in front
 		}
 		names, held = names[:0], 0
 		clear(data)

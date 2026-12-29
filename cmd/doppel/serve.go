@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/api"
+	"github.com/vinaysinghts/doppel/internal/clients"
 	"github.com/vinaysinghts/doppel/internal/jobs"
 	"github.com/vinaysinghts/doppel/internal/practice"
 	"github.com/vinaysinghts/doppel/internal/shared"
@@ -78,9 +79,7 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	stores := shared.New(openShared(logger))
-	m, err := jobs.New(*stateDir, func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-		return run(shared.With(ctx, stores), args, stdout, stderr)
-	})
+	m, hub, err := newManager(*stateDir, stores)
 	if err != nil {
 		fmt.Fprintf(stderr, "doppel: %v\n", err)
 		return 1
@@ -125,7 +124,7 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "metrics: http://%s/metrics (anyone who can reach this address can read folder names and sizes)\n", mln.Addr())
 	}
 	var stopping atomic.Bool
-	srv := &http.Server{Handler: withProbes(&stopping, protect(mt, token, newHandler(m, mt, stores, *practiceMode))), ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: withProbes(&stopping, protect(mt, token, hub, newHandler(m, mt, stores, hub, *practiceMode))), ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError), ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
 	fmt.Fprintf(stdout, "doppel UI: http://%s\njob history: %s\nCtrl-C stops the server and any running job\n", ln.Addr(), *stateDir)
 	<-ctx.Done()
@@ -134,6 +133,7 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "stopping...")
 	stopping.Store(true)
 	m.Close()
+	hub.Close() // agents wait in long requests, which Shutdown would wait for
 	stopCtx, cancel := context.WithTimeout(context.Background(), stopWait)
 	defer cancel()
 	srv.Shutdown(stopCtx)
@@ -143,6 +143,20 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	stores.Close()
 	fmt.Fprintln(stdout, "stopped")
 	return 0
+}
+
+// newManager makes the job queue and the list of clients. Jobs hand work to
+// clients, and a client that comes or goes is news for the browsers.
+func newManager(stateDir string, stores *shared.Stores) (*jobs.Manager, *clients.Hub, error) {
+	var hub *clients.Hub
+	m, err := jobs.New(stateDir, func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+		return run(clients.With(shared.With(ctx, stores), hub), args, stdout, stderr)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	hub, err = clients.Open(filepath.Join(stateDir, "clients.json"), clients.DefaultTiming, func() { go m.Changed() })
+	return m, hub, err
 }
 
 // stopWait is how long requests may take to finish at the end. Kubernetes
@@ -173,13 +187,14 @@ func withProbes(stopping *atomic.Bool, next http.Handler) http.Handler {
 // protect keeps strangers out: by token if there is one, else by accepting
 // this machine only. Refused requests are counted too: many of them mean that
 // someone is trying.
-func protect(mt *serverMetrics, token *tokenFile, h http.Handler) http.Handler {
-	if token == nil {
-		return mt.measure(guard(true, h))
+func protect(mt *serverMetrics, token *tokenFile, hub *clients.Hub, h http.Handler) http.Handler {
+	users := guard(true, h)
+	if token != nil {
+		// The token already stops DNS rebinding: a browser sends a password only to
+		// the site it was typed in for. So the server may have any name.
+		users = requireToken(token, guard(false, h))
 	}
-	// The token already stops DNS rebinding: a browser sends a password only to
-	// the site it was typed in for. So the server may have any name.
-	return mt.measure(requireToken(token, guard(false, h)))
+	return mt.measure(admitClients(hub, guard(false, h), users))
 }
 
 func isLoopback(host string) bool {
@@ -221,13 +236,15 @@ func guard(localOnly bool, next http.Handler) http.Handler {
 
 const eventsRoute = "GET /api/events"
 
-func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, practiceMode bool) http.Handler {
+func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, hub *clients.Hub, practiceMode bool) http.Handler {
 	web, _ := fs.Sub(webFiles, "web")
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServerFS(web))
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		st := readState(m)
 		st.Practice = practiceMode
+		st.Clients = hub.List()
+		st.Host, _ = os.Hostname()
 		st.Health = checkHealth(st, time.Now(), fsyncWait.Quantile(0.99))
 		reply(w, 200, st)
 	})
@@ -248,7 +265,7 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, pract
 			replyErr(w, badRequest{errors.New("start the server with doppel serve -practice to use this")})
 			return
 		}
-		spec, err := req.spec()
+		spec, err := req.spec(hub)
 		if err != nil {
 			replyErr(w, badRequest{err})
 			return
@@ -290,7 +307,26 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, pract
 		reply(w, 200, struct{}{})
 	})
 	mux.HandleFunc("GET /api/folders", listFolders)
-	mux.HandleFunc("GET /api/browse", browseFolders)
+	mux.HandleFunc("GET /api/browse", func(w http.ResponseWriter, r *http.Request) { browse(hub, w, r) })
+	mux.HandleFunc("POST /api/clients", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Name string }
+		if !decode(w, r, &req) {
+			return
+		}
+		token, err := hub.Add(req.Name)
+		if err != nil {
+			replyErr(w, badRequest{err})
+			return
+		}
+		reply(w, http.StatusCreated, map[string]string{"name": req.Name, "token": token})
+	})
+	mux.HandleFunc("DELETE /api/clients/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if err := hub.Remove(r.PathValue("name")); err != nil {
+			replyErr(w, badRequest{err})
+			return
+		}
+		reply(w, 200, struct{}{})
+	})
 	mux.HandleFunc("GET /api/trend", func(w http.ResponseWriter, r *http.Request) {
 		out := []trendPoint{}
 		if mt.trend != nil {
@@ -300,18 +336,18 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, pract
 	})
 	mux.HandleFunc("POST /api/reminder", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Source, Store string
-			Off           bool
+			Client, Source, Store string
+			Off                   bool
 		}
 		if decode(w, r, &req) {
-			m.Mute(jobs.Plan{Source: req.Source, Store: req.Store}, req.Off)
+			m.Mute(jobs.Plan{Client: req.Client, Source: req.Source, Store: req.Store}, req.Off)
 			reply(w, 200, struct{}{})
 		}
 	})
 	serveLogs(mux, func() []string { s, _ := m.Config(); return s })
 	mux.HandleFunc(eventsRoute, func(w http.ResponseWriter, r *http.Request) { events(m, w, r) })
 	v1 := api.New(stores, func() []string { s, _ := m.Config(); return s })
-	v1.Practice = practiceMode
+	v1.Practice, v1.Clients = practiceMode, hub
 	for _, rt := range v1.Routes() {
 		mux.HandleFunc(rt.Method+" "+rt.Path, rt.Handle)
 	}
@@ -427,9 +463,12 @@ type runRequest struct {
 }
 
 // spec validates a request and fills in what the command needs.
-func (q runRequest) spec() (jobs.Spec, error) {
+func (q runRequest) spec(hub *clients.Hub) (jobs.Spec, error) {
 	s := q.Spec
 	var err error
+	if s.Kind != jobs.Ingest {
+		s.Client = "" // set below, if a snapshot has one
+	}
 	if s.Kind == jobs.Testdata {
 		s.Store = ""
 		if s.Source, err = cleanPath(s.Source); err != nil {
@@ -473,23 +512,34 @@ func (q runRequest) spec() (jobs.Spec, error) {
 		if snap, err = snapshot.Load(s.Store, s.Snapshot); err != nil {
 			return s, fmt.Errorf("snapshot %q is not in this store", s.Snapshot)
 		}
-		s.Source = snap.Root
+		s.Client, s.Source = snap.Client, snap.Root
 	}
 	switch s.Kind {
 	case jobs.Ingest:
-		if s.Source, err = cleanPath(s.Source); err != nil {
+		if s.Client != "" {
+			if s.Source, err = clientPath(hub, s.Client, s.Source); err != nil {
+				return s, err
+			}
+		} else if s.Source, err = cleanPath(s.Source); err != nil {
 			return s, fmt.Errorf("source: %w", err)
 		}
-		if st, err := os.Stat(s.Source); err != nil {
+		c, _ := hub.Get(s.Client)
+		host, _ := os.Hostname()
+		here := s.Client == "" || c.Host == host // an agent may run beside the server
+		if st, err := os.Stat(s.Source); !here {
+			// The agent looks at the folder: we can't.
+		} else if err != nil {
 			return s, fmt.Errorf("source: %s can't be read: %w", s.Source, errors.Unwrap(err))
 		} else if !st.IsDir() {
 			return s, fmt.Errorf("source: %s is not a folder", s.Source)
 		}
-		if inside(s.Store, s.Source) {
-			return s, errors.New("the store is inside the source folder, so every backup would back up the store itself. Pick a store outside it")
-		}
-		if inside(s.Source, s.Store) {
-			return s, errors.New("the source is inside the store folder")
+		if here {
+			if inside(s.Store, s.Source) {
+				return s, errors.New("the store is inside the source folder, so every backup would back up the store itself. Pick a store outside it")
+			}
+			if inside(s.Source, s.Store) {
+				return s, errors.New("the source is inside the store folder")
+			}
 		}
 		if entries, err := os.ReadDir(s.Store); err == nil && len(entries) > 0 {
 			if _, err := store.ReadUsage(s.Store); err != nil {
@@ -497,6 +547,9 @@ func (q runRequest) spec() (jobs.Spec, error) {
 			}
 		}
 	case jobs.Restore:
+		if q.Original && snap.Client != "" {
+			return s, fmt.Errorf("%s was backed up from %s, and restoring to a client isn't possible yet. Restore to a folder on this server instead", snap.Root, snap.Client)
+		}
 		if q.Original {
 			s.To, s.Overwrite = snap.Root, true
 			st, err := os.Stat(snap.Root)
@@ -532,6 +585,7 @@ type snapInfo struct {
 }
 
 type planInfo struct {
+	Client    string     `json:"client"` // "": this machine
 	Source    string     `json:"source"`
 	Store     string     `json:"store"`
 	Snapshots []snapInfo `json:"snapshots"` // oldest first
@@ -556,6 +610,9 @@ type state struct {
 	Runs     []jobs.Run  `json:"runs"`
 	Practice bool        `json:"practice"` // doppel serve -practice
 	Health   []check     `json:"health"`
+
+	Host    string         `json:"host"`
+	Clients []clients.Info `json:"clients"`
 }
 
 // readState collects everything the page shows. It never opens a store, so it
@@ -573,7 +630,7 @@ func readState(m *jobs.Manager) state {
 		if !ok {
 			i = len(st.Plans)
 			at[p] = i
-			st.Plans = append(st.Plans, planInfo{Source: p.Source, Store: p.Store, Snapshots: []snapInfo{}, Practice: practice.Folder(p.Source), Muted: slices.Contains(muted, p)})
+			st.Plans = append(st.Plans, planInfo{Client: p.Client, Source: p.Source, Store: p.Store, Snapshots: []snapInfo{}, Practice: p.Client == "" && practice.Folder(p.Source), Muted: slices.Contains(muted, p)})
 		}
 		return &st.Plans[i]
 	}
@@ -595,7 +652,7 @@ func readState(m *jobs.Manager) state {
 		for _, s := range snaps {
 			info.Snapshots++
 			info.SnapshotBytes += s.Bytes
-			p := plan(jobs.Plan{Source: s.Root, Store: path})
+			p := plan(jobs.Plan{Client: s.Client, Source: s.Root, Store: path})
 			p.Snapshots = append(p.Snapshots, snapInfo{s.ID, s.Time, s.Files, s.Bytes, s.ManifestBytes})
 		}
 		st.Stores = append(st.Stores, info)
@@ -605,19 +662,54 @@ func readState(m *jobs.Manager) state {
 
 const maxBrowse = 2000 // folders in one list; nobody scrolls through more
 
-// browseFolders lists the folders in a folder, for the Browse dialog. If the
-// path doesn't exist, it starts at the nearest one above that does: a store
-// that is about to be made has a name, but no folder yet.
-func browseFolders(w http.ResponseWriter, r *http.Request) {
-	type folder struct {
-		Name  string `json:"name"`
-		Store bool   `json:"store"`
+type folder struct {
+	Name  string `json:"name"`
+	Store bool   `json:"store"`
+}
+
+type folderList struct {
+	Path    string   `json:"path"`
+	Parent  string   `json:"parent"`        // "" at the top
+	Top     string   `json:"top,omitempty"` // of a client: the allowed folder that Path is in
+	Folders []folder `json:"folders"`       // names; full paths if Path is ""
+	More    bool     `json:"more"`
+	Error   string   `json:"error,omitempty"`
+}
+
+// browse lists the folders in a folder, of this machine or of a client.
+func browse(hub *clients.Hub, w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if name := q.Get("client"); name != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		var data json.RawMessage
+		err := hub.Do(ctx, name, clients.Task{Kind: clients.Browse, Path: q.Get("path")}, func(r clients.Report) { data = r.Data })
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%s took too long to answer", name)
+		}
+		var l folderList
+		if err == nil {
+			err = json.Unmarshal(data, &l) // checked here: it comes from another machine
+		}
+		if err != nil {
+			replyErr(w, badRequest{err})
+			return
+		}
+		reply(w, 200, l)
+		return
 	}
-	dir, err := cleanPath(cmp.Or(r.URL.Query().Get("path"), "~"))
+	dir, err := cleanPath(cmp.Or(q.Get("path"), "~"))
 	if err != nil {
 		replyErr(w, badRequest{err})
 		return
 	}
+	reply(w, 200, foldersIn(dir))
+}
+
+// foldersIn lists the folders in dir. If dir doesn't exist, it starts at the
+// nearest one above that does: a store that is about to be made has a name,
+// but no folder yet.
+func foldersIn(dir string) folderList {
 	for {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
 			break
@@ -628,13 +720,7 @@ func browseFolders(w http.ResponseWriter, r *http.Request) {
 		}
 		dir = up
 	}
-	out := struct {
-		Path    string   `json:"path"`
-		Parent  string   `json:"parent"` // "" at the top
-		Folders []folder `json:"folders"`
-		More    bool     `json:"more"`
-		Error   string   `json:"error,omitempty"`
-	}{Path: dir, Folders: []folder{}}
+	out := folderList{Path: dir, Folders: []folder{}}
 	if up := filepath.Dir(dir); up != dir {
 		out.Parent = up
 	}
@@ -657,7 +743,7 @@ func browseFolders(w http.ResponseWriter, r *http.Request) {
 		}
 		out.Folders = append(out.Folders, folder{e.Name(), store.Exists(filepath.Join(dir, e.Name()))})
 	}
-	reply(w, 200, out)
+	return out
 }
 
 // listFolders suggests folders for a half-typed path. Browsers don't reveal

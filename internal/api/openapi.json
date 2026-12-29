@@ -535,6 +535,14 @@
       "schema": {
        "type": "string"
       }
+     },
+     {
+      "name": "client",
+      "in": "query",
+      "description": "Only snapshots of this machine. With root and without client: only those of the server itself. A client always gets its own only",
+      "schema": {
+       "type": "string"
+      }
      }
     ],
     "responses": {
@@ -1881,6 +1889,191 @@
      }
     }
    }
+  },
+  "/v1/agent/next": {
+   "post": {
+    "operationId": "nextTask",
+    "summary": "Wait for something to do",
+    "description": "For agents. Answers at once if there is a task, else after up to 25 seconds with none (long polling).",
+    "security": [
+     {
+      "clientHeader": [],
+      "clientToken": []
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Question"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "client",
+          "task"
+         ],
+         "properties": {
+          "client": {
+           "type": "string"
+          },
+          "task": {
+           "nullable": true,
+           "allOf": [
+            {
+             "$ref": "#/components/schemas/Task"
+            }
+           ]
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "Not the token of a client",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such task or client",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Try again",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/agent/tasks/{task}/report": {
+   "post": {
+    "operationId": "reportTask",
+    "summary": "Send news from a task",
+    "description": "For agents, every few seconds while a task runs. The answer says whether to stop.",
+    "security": [
+     {
+      "clientHeader": [],
+      "clientToken": []
+     }
+    ],
+    "parameters": [
+     {
+      "name": "task",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Report"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "required": [
+          "stop"
+         ],
+         "properties": {
+          "stop": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "The request is wrong; sending it again won't help",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "Not the token of a client",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "No such task or client",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "Try again",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    }
+   }
   }
  },
  "components": {
@@ -1895,6 +2088,11 @@
     "type": "http",
     "scheme": "bearer",
     "description": "Only if the server was started with -token-file. Then every request needs it, and one without it gets 401. Basic authentication works too, with the token as the password."
+   },
+   "clientToken": {
+    "type": "http",
+    "scheme": "bearer",
+    "description": "The token of one client, from \"Add a client\" in the UI. It opens only what an agent needs: its own tasks, the stores, sending chunks, and its own snapshots."
    }
   },
   "schemas": {
@@ -1937,6 +2135,10 @@
      "time": {
       "type": "string",
       "format": "date-time"
+     },
+     "client": {
+      "type": "string",
+      "description": "Machine the folder is on; left out for the server itself"
      },
      "root": {
       "type": "string"
@@ -2218,6 +2420,100 @@
       "type": "integer",
       "minimum": 0,
       "description": "How often it fired"
+     }
+    }
+   },
+   "Question": {
+    "type": "object",
+    "description": "What an agent asks with",
+    "properties": {
+     "host": {
+      "type": "string"
+     },
+     "os": {
+      "type": "string"
+     },
+     "home": {
+      "type": "string"
+     },
+     "allow": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "The only folders the agent reads"
+     },
+     "running": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "nullable": true,
+      "description": "IDs of the tasks it is working on. A task that isn't named here is sent (again)"
+     }
+    }
+   },
+   "Task": {
+    "type": "object",
+    "required": [
+     "id",
+     "kind",
+     "path"
+    ],
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "browse",
+       "backup"
+      ]
+     },
+     "path": {
+      "type": "string"
+     },
+     "store": {
+      "type": "string",
+      "description": "Backup: ID of the store"
+     },
+     "full": {
+      "type": "boolean",
+      "description": "Backup: read unchanged files too"
+     }
+    }
+   },
+   "Report": {
+    "type": "object",
+    "required": [
+     "seq"
+    ],
+    "properties": {
+     "seq": {
+      "type": "integer",
+      "description": "Counts from 1. A report with a number that was already taken is ignored, so sending again is safe"
+     },
+     "stdout": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "stderr": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "data": {
+      "description": "Browse: the list of folders"
+     },
+     "done": {
+      "type": "boolean"
+     },
+     "exit": {
+      "type": "integer"
      }
     }
    }

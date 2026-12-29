@@ -30,18 +30,18 @@ func TestSaveListLatest(t *testing.T) {
 	if err != nil || len(all) != 3 { // before the same-second pair below
 		t.Fatalf("List: %d snapshots, %v", len(all), err)
 	}
-	s, ok, err := Latest(dir, "/a")
+	s, ok, err := Latest(dir, "", "/a")
 	if err != nil || !ok || s.Files != 2 {
 		t.Fatalf("Latest(/a) = %+v, %v, %v; want the third one", s, ok, err)
 	}
-	if _, ok, _ := Latest(dir, "/nope"); ok {
+	if _, ok, _ := Latest(dir, "", "/nope"); ok {
 		t.Fatal("Latest found a snapshot for an unknown root")
 	}
 	// Same second, IDs whose random suffixes sort the "wrong" way: time decides.
 	same := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	Save(dir, Snapshot{ID: NewID(same, "ffff"), Time: same, Root: "/c", Files: 1})
 	Save(dir, Snapshot{ID: NewID(same, "0000"), Time: same.Add(time.Millisecond), Root: "/c", Files: 2})
-	if s, _, _ := Latest(dir, "/c"); s.Files != 2 {
+	if s, _, _ := Latest(dir, "", "/c"); s.Files != 2 {
 		t.Fatalf("Latest picked by ID suffix, not by time: %+v", s)
 	}
 	if _, err := Load(dir, "../../etc/passwd"); err == nil {

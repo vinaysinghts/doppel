@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/chunk"
+	"github.com/vinaysinghts/doppel/internal/clients"
 	"github.com/vinaysinghts/doppel/internal/manifest"
 	"github.com/vinaysinghts/doppel/internal/segment"
 	"github.com/vinaysinghts/doppel/internal/shared"
@@ -61,6 +62,7 @@ type Server struct {
 	Known  func() []string // folders of the stores clients may use
 
 	Practice bool // allow faults, on practice stores only
+	Clients  *clients.Hub
 
 	uploads chan struct{}
 }
@@ -85,6 +87,8 @@ func (s *Server) Routes() []Route {
 			w.Write(Spec)
 		}},
 		{"GET", "/v1/stores", s.listStores},
+		{"POST", "/v1/agent/next", s.nextTask},
+		{"POST", "/v1/agent/tasks/{task}/report", s.report},
 		{"POST", st + "/chunks/missing", s.missing},
 		{"POST", st + "/chunks", s.putBulk},
 		{"PUT", st + "/chunks/{sha256}", s.putChunk},
@@ -364,14 +368,17 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request) {
 
 // Snapshot is one backup.
 type Snapshot struct {
-	ID    string    `json:"id"`
-	Time  time.Time `json:"time"`
-	Root  string    `json:"root"`
-	Files int       `json:"files"`
-	Bytes int64     `json:"bytes"`
+	ID     string    `json:"id"`
+	Time   time.Time `json:"time"`
+	Client string    `json:"client,omitempty"`
+	Root   string    `json:"root"`
+	Files  int       `json:"files"`
+	Bytes  int64     `json:"bytes"`
 }
 
-func brief(s snapshot.Snapshot) Snapshot { return Snapshot{s.ID, s.Time, s.Root, s.Files, s.Bytes} }
+func brief(s snapshot.Snapshot) Snapshot {
+	return Snapshot{s.ID, s.Time, s.Client, s.Root, s.Files, s.Bytes}
+}
 
 func (s *Server) listSnapshots(w http.ResponseWriter, r *http.Request) {
 	dir, err := s.dir(r)
@@ -384,9 +391,14 @@ func (s *Server) listSnapshots(w http.ResponseWriter, r *http.Request) {
 		replyErr(w, err)
 		return
 	}
+	q := r.URL.Query()
+	root, client, byClient := q.Get("root"), q.Get("client"), q.Has("client") || q.Has("root")
+	if me := clients.Name(r.Context()); me != "" {
+		client, byClient = me, true // a client sees its own snapshots only
+	}
 	out := []Snapshot{}
 	for i := len(all) - 1; i >= 0; i-- { // newest first
-		if root := r.URL.Query().Get("root"); root == "" || root == all[i].Root {
+		if (root == "" || root == all[i].Root) && (!byClient || client == all[i].Client) {
 			out = append(out, brief(all[i]))
 		}
 	}
@@ -396,7 +408,8 @@ func (s *Server) listSnapshots(w http.ResponseWriter, r *http.Request) {
 func load(dir string, r *http.Request) (snapshot.Snapshot, error) {
 	id := r.PathValue("snapshot")
 	snap, err := snapshot.Load(dir, id)
-	if errors.Is(err, fs.ErrNotExist) || (err != nil && strings.ContainsAny(id, `/\`)) || id == "." || id == ".." {
+	me := clients.Name(r.Context())
+	if errors.Is(err, fs.ErrNotExist) || (err == nil && me != "" && me != snap.Client) || (err != nil && strings.ContainsAny(id, `/\`)) || id == "." || id == ".." {
 		return snap, fail(http.StatusNotFound, "no_snapshot", "no snapshot %.80q in this store", id)
 	}
 	return snap, err
@@ -578,7 +591,7 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 		suffix := make([]byte, 2)
 		rand.Read(suffix)
 		now := time.Now()
-		snap := snapshot.Snapshot{ID: snapshot.NewID(now, hex.EncodeToString(suffix)), Time: now, Root: head.Root, Chunking: head.Chunking}
+		snap := snapshot.Snapshot{ID: snapshot.NewID(now, hex.EncodeToString(suffix)), Time: now, Client: clients.Name(r.Context()), Root: head.Root, Chunking: head.Chunking}
 		lost := map[string]bool{}
 		l := fileList{d: d}
 		params := chunk.Params{Min: 4 << 10, Avg: 16 << 10, Max: 128 << 10} // as in ingest, so file lists dedupe too

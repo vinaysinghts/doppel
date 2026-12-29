@@ -11,7 +11,7 @@ groups:
         for: 1h
         labels: {severity: critical}
         annotations:
-          summary: "No backup of {{ $labels.source }} for over 7 days"
+          summary: "No backup of {{ $labels.source }}{{ with $labels.client }} on {{ . }}{{ end }} for over 7 days"
       - alert: BackupDamaged
         expr: increase(doppel_verify_damaged_chunks_total{practice="false"}[1d]) > 0
         labels: {severity: critical}

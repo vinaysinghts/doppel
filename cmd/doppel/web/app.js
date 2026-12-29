@@ -4,7 +4,7 @@
 // file names are chosen by whoever made the files.
 
 const $ = (id) => document.getElementById(id);
-const S = { home: "", stores: [], plans: [], runs: [], health: [] };
+const S = { home: "", stores: [], plans: [], runs: [], health: [], clients: [], host: "" };
 let filter = "all", openSnap = null, drawerRun = null, showAll = false;
 const wide = new Set();       // routes showing every snapshot
 const fresh = new Set();      // snapshots that just arrived: animate once
@@ -73,8 +73,10 @@ const attempt = (p) => p.catch((e) => toast(e.message));
 /* ---------- words for jobs ---------- */
 
 const active = (r) => r.status === "running" || r.status === "queued";
+// placed names a folder, and its machine unless it is the server.
+const placed = (s) => (s.client ? (s.source || "") + " on " + s.client : tidy(s.source || ""));
 function title(r) {
-  const s = r.spec, run = active(r), src = tidy(s.source || ""), st = base(s.store);
+  const s = r.spec, run = active(r), src = placed(s), st = base(s.store);
   switch (s.kind) {
     case "ingest": return (run ? "Backing up " : "Backed up ") + src;
     case "restore": return (run ? "Restoring " : "Restored ") + (s.only ? s.only + " from " : "") + src;
@@ -88,7 +90,7 @@ function title(r) {
 }
 function heading(r) { // a job that didn't finish must not read as if it had
   const verb = { ingest: "Backup of ", restore: "Restore of ", gc: "Garbage collection in ", verify: "Verification of ", forget: "Forgetting a snapshot of ", testdata: "Test data in ", damage: "Damaging " }[r.spec.kind];
-  return active(r) || r.status === "done" ? title(r) : verb + (r.spec.source ? tidy(r.spec.source) : base(r.spec.store));
+  return active(r) || r.status === "done" ? title(r) : verb + (r.spec.source ? placed(r.spec) : base(r.spec.store));
 }
 function outcome(r) {
   const x = r.result || {};
@@ -132,7 +134,7 @@ const runTime = (r) => (r.started ? (new Date(r.finished || Date.now()) - new Da
 function render() {
   const key = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
   $("practice-open").hidden = !S.practice;
-  renderHealthLine(); if ($("health").open) renderHealth();
+  renderJoined(); renderHealthLine(); if ($("health").open) renderHealth();
   renderHeadline(); renderDock(); renderBackups(); renderStores(); renderActivity();
   if ($("practice").open) renderPractice();
   if (key && !document.querySelector("dialog[open]")) {
@@ -234,19 +236,35 @@ function renderDock() {
 }
 
 function renderBackups() {
-  const box = $("backups");
-  if (!S.plans.length) {
-    box.replaceChildren(h("div", { class: "empty" }, "No backups yet. Pick a folder and where to keep it. The first run reads everything; later runs only open files that changed.",
-      h("button", { onclick: () => backupDialog() }, "Back up a folder")));
+  const box = $("backups"), byName = (a, b) => a.source.localeCompare(b.source) || a.store.localeCompare(b.store); // so that finishing a backup never moves a row
+  const of = (name) => S.plans.filter((p) => p.client === name).sort(byName).map(route);
+  const gone = [...new Set(S.plans.map((p) => p.client))].filter((n) => n && !S.clients.some((c) => c.name === n)).sort();
+  const start = h("div", { class: "empty" }, "No backups yet. Pick a folder and where to keep it. The first run reads everything; later runs only open files that changed.", h("button", { onclick: () => backupDialog() }, "Back up a folder"));
+  $("new-backup").hidden = !!(S.clients.length || gone.length); // each machine has its own button then
+  if (!S.clients.length && !gone.length) { // one machine: nothing to group
+    box.replaceChildren(...(S.plans.length ? of("") : [start]));
+    dropStreams();
     return;
   }
-  // By name, so that finishing a backup never moves a row.
-  box.replaceChildren(...[...S.plans].sort((a, b) => a.source.localeCompare(b.source) || a.store.localeCompare(b.store)).map(route));
+  const machine = (key, name, on, about, actions, rows, none) => h("section", { class: "machine", "aria-label": name },
+    h("div", { class: "machine-head" }, h("i", { class: "lamp" + (on ? " on" : ""), "aria-hidden": "true" }), h("div", {}, h("h3", {}, name), h("p", { class: "soft" }, about)), h("div", { class: "actions" }, actions)),
+    rows.length ? rows : h("p", { class: "none" }, none));
+  box.replaceChildren(
+    machine("", "This server", true, S.host || "", h("button", { "data-key": "add-", onclick: () => backupDialog() }, "Back up a folder"), of(""), "Nothing on the server itself is backed up."),
+    ...S.clients.map((c) => {
+      const seen = !c.seen.startsWith("0001");
+      return machine(c.name, c.name, c.online, c.online ? `Connected${c.host && c.host !== c.name ? " from " + c.host : ""}` : seen ? "Not connected since " + ago(c.seen) : "Waiting for its agent to connect", [
+        h("button", { "data-key": "rmc" + c.name, onclick: () => removeClient(c) }, "Remove"),
+        h("button", { "data-key": "add-" + c.name, disabled: !c.online, onclick: () => backupDialog(c) }, "Back up a folder")], of(c.name),
+      c.online ? "No folders yet. Back one up, and it stays in this list." : seen ? "No folders yet. Start doppel agent on it to add some." : "Run the command from \u201cAdd a client\u201d on it. If you lost the token, remove the client and add it again.");
+    }),
+    ...gone.map((n) => machine(n, n, false, "Removed. Its snapshots are still in the store and can be restored.", null, of(n), "")));
   dropStreams();
 }
 function route(p) {
-  const id = p.source + "\n" + p.store, all = p.snapshots, mine = S.runs.filter((r) => active(r) && (((r.spec.kind === "ingest" || r.spec.kind === "restore") && r.spec.store === p.store) || r.spec.kind === "testdata") && r.spec.source === p.source);
+  const id = p.client + "\n" + p.source + "\n" + p.store, all = p.snapshots, mine = S.runs.filter((r) => active(r) && (((r.spec.kind === "ingest" || r.spec.kind === "restore") && r.spec.store === p.store) || r.spec.kind === "testdata") && r.spec.source === p.source && (r.spec.client || "") === p.client);
   const live = mine.find((r) => r.status === "running") || mine[mine.length - 1], busy = mine.some((r) => r.spec.kind === "ingest");
+  const c = p.client && S.clients.find((x) => x.name === p.client), away = !!p.client && !(c && c.online);
   const shown = wide.has(id) ? all : all.slice(-8), picked = all.find((s) => openSnap === p.store + s.id);
   const dots = shown.map((s) => {
     const key = p.store + s.id, isNew = fresh.delete(key);
@@ -265,7 +283,7 @@ function route(p) {
       wire,
       h("div", { class: "end", title: p.store }, h("b", {}, base(p.store)), live ? h("span", { "data-pace": live.id }, pace(live)) : h("span", {}, newest ? "Backed up " + ago(newest.time) : "Never backed up")),
       h("div", { class: "actions" },
-        h("button", { "data-key": "bk" + id, disabled: busy, onclick: () => attempt(submit({ kind: "ingest", store: p.store, source: p.source })) }, busy ? "Backing up" : "Back up now"),
+        h("button", { "data-key": "bk" + id, disabled: busy || away, title: away ? p.client + " isn't connected" : null, onclick: () => attempt(submit({ kind: "ingest", client: p.client, store: p.store, source: p.source })) }, busy ? "Backing up" : "Back up now"),
         h("button", { "data-key": "rs" + id, disabled: !all.length, onclick: () => restoreDialog(p, newest) }, "Restore"))),
     S.practice && p.practice && h("p", { class: "tools" }, h("button", { class: "link", "data-key": "ch" + id, onclick: () => changeDialog(p) }, "Add or change test data")),
     picked && snapPanel(p, picked, all[all.indexOf(picked) - 1]));
@@ -277,7 +295,7 @@ function snapPanel(p, s, before) {
     h("div", { class: "actions" },
       h("button", { class: "primary", onclick: () => restoreDialog(p, s) }, "Restore"),
       h("button", { onclick: () => browse(p, s.id, "") }, "Look inside"),
-      h("button", { onclick: () => confirmDialog("Forget this snapshot?", `You won't be able to restore ${tidy(p.source)} as it was on ${when(s.time)}. Other snapshots aren't affected. Its space comes back when you reclaim space in the store.`, "Forget snapshot",
+      h("button", { onclick: () => confirmDialog("Forget this snapshot?", `You won't be able to restore ${placed(p)} as it was on ${when(s.time)}. Other snapshots aren't affected. Its space comes back when you reclaim space in the store.`, "Forget snapshot",
         () => submit({ kind: "forget", store: p.store, snapshot: s.id })) }, "Forget")));
 }
 
@@ -346,62 +364,98 @@ function form(head, body, button, onsubmit, extra) {
   return { f, ok };
 }
 const confirmDialog = (head, text, button, fn) => form(head, [h("p", {}, text)], button, fn);
-function folderInput(name, value, placeholder) {
+function folderInput(name, value, placeholder, client) {
   const i = h("input", { type: "text", name, value: value || "", placeholder, list: "folders", autocomplete: "off", spellcheck: "false", autocapitalize: "off", required: true });
   const suggest = async () => { try { $("folders").replaceChildren(...(await api("GET", "/api/folders?path=" + encodeURIComponent(i.value))).map((p) => h("option", { value: p }))); } catch { /* suggestions are optional */ } };
-  i.addEventListener("input", suggest); i.addEventListener("focus", suggest);
-  return h("span", { class: "with-browse" }, i, h("button", { type: "button", onclick: () => pickFolder(i, name) }, "Browse"));
+  if (client) i.removeAttribute("list"); // the suggestions are folders of the server
+  else { i.addEventListener("input", suggest); i.addEventListener("focus", suggest); }
+  return h("span", { class: "with-browse" }, i, h("button", { type: "button", onclick: () => pickFolder(i, name, client) }, "Browse"));
 }
-// pickFolder lets the person click through the folders of the machine doppel
-// runs on. The browser's own picker can't do that: it hides real paths.
-function pickFolder(input, name) {
+// pickFolder lets the person click through the folders of the server, or of a
+// client. The browser's own picker can't do that: it hides real paths.
+function pickFolder(input, name, client) {
   const d = $("picker"), isNew = name !== "source" && name !== "path"; // these two must exist
   let here = "", hidden = false, mine = 0;
+  const pick = h("button", { type: "button", class: "primary", onclick: () => choose() }, "Choose this folder");
   const where = h("nav", { class: "crumbs", "aria-label": "Folder" }), list = h("ul", { class: "tree folders" }), note = h("p", { class: "soft", role: "status" });
   const fresh = h("input", { type: "text", spellcheck: "false", autocapitalize: "off", placeholder: "Leave empty to use the folder above" });
   const choose = () => {
     const extra = isNew ? fresh.value.trim().replace(/^\/+|\/+$/g, "") : "";
-    input.value = tidy(extra ? here.replace(/\/$/, "") + "/" + extra : here);
+    const full = extra ? here.replace(/\/$/, "") + "/" + extra : here;
+    input.value = client ? full : tidy(full);
     input.dispatchEvent(new Event("change", { bubbles: true })); d.close(); input.focus();
   };
   async function go(path) {
     const turn = ++mine;
     let r;
-    try { r = await api("GET", "/api/browse?path=" + encodeURIComponent(path)); } catch (e) { note.textContent = e.message; return; }
+    if (client) note.textContent = "Asking " + client.name;
+    try { r = await api("GET", "/api/browse?path=" + encodeURIComponent(path) + (client ? "&client=" + client.name : "")); } catch (e) { if (turn === mine) note.textContent = e.message; return; }
     if (turn !== mine) return;
-    here = r.path;
+    here = r.path; pick.disabled = !here; // a client's list of allowed folders isn't a folder
     const parts = here.split("/").filter(Boolean);
-    where.replaceChildren(...["", ...parts].flatMap((p, i) => {
+    if (client) { // nothing above an allowed folder can be opened
+      const inner = here ? here.slice(r.top.length).split("/").filter(Boolean) : [], at = (n) => [r.top.replace(/\/$/, ""), ...inner.slice(0, n)].join("/") || "/";
+      const steps = [["Allowed folders", ""], ...(here ? [[r.top, r.top], ...inner.map((p, i) => [p, at(i + 1)])] : [])];
+      where.replaceChildren(...steps.flatMap(([label, to], i) => i === steps.length - 1 ? [h("b", {}, label)] : [client.allow.length > 1 || i ? h("button", { type: "button", class: "link", onclick: () => go(to) }, label) : h("span", { class: "soft" }, label), h("span", { class: "soft" }, " / ")]));
+    } else where.replaceChildren(...["", ...parts].flatMap((p, i) => {
       const label = i ? p : "Computer", at = "/" + parts.slice(0, i).join("/");
       return i === parts.length ? [h("b", {}, label)] : [h("button", { type: "button", class: "link", onclick: () => go(at) }, label), h("span", { class: "soft" }, " / ")];
     }));
     const shown = r.folders.filter((f) => hidden || !f.name.startsWith("."));
-    list.replaceChildren(...shown.map((f) => h("li", {}, h("button", { type: "button", onclick: () => { if (f.store) fresh.value = ""; /* it is the store: no new folder in it */ go(here.replace(/\/$/, "") + "/" + f.name); } },
+    list.replaceChildren(...shown.map((f) => h("li", {}, h("button", { type: "button", onclick: () => { if (f.store) fresh.value = ""; /* it is the store: no new folder in it */ go(here ? here.replace(/\/$/, "") + "/" + f.name : f.name); } },
       h("svg", { viewBox: "0 0 20 20", "aria-hidden": "true" }, h("path", { d: "M2.5 5.5h5l2 2h8v8.5h-15z" })), h("span", {}, f.name), h("span", { class: "soft r" }, f.store ? "doppel store" : "")))));
     list.scrollTop = 0;
     const left = r.folders.length - shown.length;
     note.textContent = r.error || (r.more ? "Only the first folders are shown. Type the path instead." : shown.length ? (left ? plural(left, "hidden folder") + " not shown" : "") : left ? `Only ${plural(left, "hidden folder")} in here` : "No folders in here");
   }
-  d.replaceChildren(h("div", {}, h("h2", {}, "Choose a folder"),
-    h("div", { class: "tools-row" }, h("button", { type: "button", onclick: () => go("~") }, "Home"), h("button", { type: "button", onclick: () => go("/") }, "Computer"),
+  d.replaceChildren(h("div", {}, h("h2", {}, client ? "Choose a folder on " + client.name : "Choose a folder"),
+    h("div", { class: "tools-row" }, !client && h("button", { type: "button", onclick: () => go("~") }, "Home"), !client && h("button", { type: "button", onclick: () => go("/") }, "Computer"),
       h("label", { class: "choice" }, h("input", { type: "checkbox", onchange: (e) => { hidden = e.target.checked; go(here); } }), h("span", {}, "Show hidden folders"))),
     where, list, note, isNew && h("label", { class: "field" }, h("span", {}, "New folder inside it"), fresh),
-    h("div", { class: "actions" }, h("button", { type: "button", onclick: () => d.close() }, "Cancel"), h("button", { type: "button", class: "primary", onclick: choose }, "Choose this folder"))));
+    h("div", { class: "actions" }, h("button", { type: "button", onclick: () => d.close() }, "Cancel"), pick)));
   fresh.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); choose(); } });
   d.showModal();
-  go(input.value || "~").then(() => { // a name that doesn't exist yet stays as the new folder
+  go(input.value || (client ? "" : "~")).then(() => { // a name that doesn't exist yet stays as the new folder
     const typed = input.value.trim().replace(/^~(?=\/|$)/, S.home || "~"), top = here.replace(/\/$/, "") + "/";
     if (isNew && typed.startsWith(top)) fresh.value = typed.slice(top.length);
   });
 }
-function backupDialog() {
+// backupDialog adds a folder of a client, or of the server itself.
+function backupDialog(client) {
   const store = folderInput("store", S.stores.length ? tidy(S.stores[0].path) : "~/doppel-store", "~/doppel-store");
-  form("Back up a folder", [
-    h("label", { class: "field" }, h("span", {}, "Folder to back up"), folderInput("source", "", "~/Documents")),
-    h("label", { class: "field" }, h("span", {}, "Store to keep it in"), store, h("small", {}, "A new folder becomes a new store. Folders that share a store also share their duplicate data.")),
+  const where = client ? " on " + client.name : S.clients.length ? " on this server" : "";
+  form(client ? "Back up a folder of " + client.name : "Back up a folder" + (S.clients.length ? " of this server" : ""), [
+    h("label", { class: "field" }, h("span", {}, "Folder" + where), folderInput("source", "", client ? client.allow[0] || "/home" : "~/Documents", client)),
+    h("label", { class: "field" }, h("span", {}, "Store to keep it in" + (client ? ", on this server" : "")), store, h("small", {}, "A new folder becomes a new store. Folders that share a store also share their duplicate data.")),
     h("label", { class: "choice" }, h("input", { type: "checkbox", name: "full" }), h("span", {}, "Read every file again"), h("small", {}, "Normally files whose size and dates haven't changed are skipped without opening them.")),
-  ], "Back up", (f) => submit({ kind: "ingest", source: f.source.value, store: f.store.value, full: f.full.checked }));
+  ], "Back up", (f) => submit({ kind: "ingest", client: client ? client.name : "", source: f.source.value, store: f.store.value, full: f.full.checked }));
 }
+const copyable = (text, label) => h("div", { class: "cmd" }, h("code", {}, text), h("button", { type: "button", "aria-label": "Copy " + label, onclick: (e) => navigator.clipboard.writeText(text).then(() => { e.target.textContent = "Copied"; }, () => toast("Couldn't copy. Select the text instead.")) }, "Copy"));
+function clientDialog() {
+  form("Add a client", [
+    h("p", {}, "A client is another machine whose folders you back up to this server."),
+    h("label", { class: "field" }, h("span", {}, "Name"), h("input", { type: "text", name: "name", placeholder: "my-laptop", required: true, maxlength: 40, spellcheck: "false", autocapitalize: "off", autocomplete: "off" }), h("small", {}, "Small letters, digits and hyphens.")),
+  ], "Add client", async (f) => { const got = await api("POST", "/api/clients", { name: f.name.value.trim() }); setTimeout(() => connectDialog(got), 0); });
+}
+// connectDialog is the only time a token is shown: the server keeps a hash.
+function connectDialog(got) {
+  const local = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+  dialog(h("form", { method: "dialog" }, h("h2", {}, "Connect " + got.name),
+    h("ol", { class: "join" },
+      h("li", {}, h("p", {}, `Run this on ${got.name}. It needs the doppel program, nothing else.`), copyable("doppel agent -join " + location.origin, "command")),
+      h("li", {}, h("p", {}, "Paste this token when it asks. It is shown only now."), copyable(got.token, "token"))),
+    h("p", { class: "soft" }, "It then lets this server read your home folder there. To allow only some folders, add ", h("code", {}, "-allow ~/Documents"), "."),
+    local && h("p", { class: "notice" }, "This server only answers to its own machine, so for now the client can only be this same machine. For others, start it with ", h("code", {}, "doppel serve -addr 0.0.0.0:7420 -token-file FILE"), "."),
+    h("p", { id: "joined", class: "joined", role: "status", "data-client": got.name }, "Waiting for it to connect"),
+    h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Close"))));
+  renderJoined();
+}
+function renderJoined() {
+  const p = $("joined"); if (!p) return;
+  const c = S.clients.find((x) => x.name === p.dataset.client);
+  if (c && c.online) { p.textContent = c.name + " is connected"; p.classList.add("yes"); }
+}
+const removeClient = (c) => confirmDialog(`Remove ${c.name}?`, "Its token stops working, so its agent can't connect any more. Snapshots you already have stay in their stores and can be restored.", "Remove client", () => api("DELETE", "/api/clients/" + c.name));
 const alsoBackUp = () => h("label", { class: "choice" }, h("input", { type: "checkbox", name: "then", checked: true }), h("span", {}, "Then back it up"), h("small", {}, "The backup waits until the files are ready."));
 function testDialog() {
   const store = S.stores.find((s) => s.practice);
@@ -443,8 +497,8 @@ function restoreDialog(p, snap) {
   const { f, ok } = form("Restore " + base(p.source), [
     h("label", { class: "field" }, h("span", {}, "Snapshot"), pick),
     h("fieldset", {}, h("legend", {}, "Restore to"),
-      radio("other", "Another folder", "Safest: nothing you have now changes."), elsewhere,
-      radio("original", "The original place, " + tidy(p.source), "Replaces the current version of each file in the snapshot. Files added since then are left alone.")),
+      radio("other", p.client ? "A folder on this server" : "Another folder", p.client ? `Restoring straight to ${p.client} isn't possible yet.` : "Safest: nothing you have now changes."), elsewhere,
+      !p.client && radio("original", "The original place, " + tidy(p.source), "Replaces the current version of each file in the snapshot. Files added since then are left alone.")),
     h("label", { class: "field" }, h("span", {}, "Only part of it (optional)"), h("input", { type: "text", name: "only", placeholder: "photos/2026/", spellcheck: "false", autocapitalize: "off" }), h("small", {}, "A folder or file inside the snapshot. Leave empty to restore everything.")),
   ], "Restore", (f) => {
     const original = f.where.value === "original";
@@ -468,6 +522,7 @@ function gcDialog(s) {
   ], "Reclaim space", () => go(false), h("button", { type: "button", onclick: () => { $("dlg").close(); attempt(go(true)); } }, "Only measure"));
 }
 $("new-backup").addEventListener("click", () => backupDialog());
+$("add-client").addEventListener("click", clientDialog);
 $("add-store").addEventListener("click", () => form("Add an existing store", [h("label", { class: "field" }, h("span", {}, "Store folder"), folderInput("path", "", "~/doppel-store"))], "Add store", (f) => api("POST", "/api/stores", { path: f.path.value })));
 for (const d of [$("dlg"), $("drawer"), $("view"), $("practice"), $("health"), $("picker")]) d.addEventListener("click", (e) => { if (e.target === d) { const b = d.getBoundingClientRect(); if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) d.close(); } });
 
@@ -503,7 +558,7 @@ function crumbs(p, id, path) {
     : [h("button", { class: "link", onclick: () => browse(p, id, parts.slice(0, i).join("/")) }, name), h("span", { class: "soft" }, " / ")]));
 }
 function browse(p, id, path) {
-  const plan = S.plans.find((x) => x.source === p.source && x.store === p.store) || p;
+  const plan = S.plans.find((x) => x.client === p.client && x.source === p.source && x.store === p.store) || p;
   const pick = h("select", { "aria-label": "Snapshot", onchange: (e) => browse(p, e.target.value, path) }, [...plan.snapshots].reverse().map((s) => h("option", { value: s.id }, when(s.time))));
   pick.value = id;
   return lookAt(async () => api("GET", `${await storeURL(p.store)}/snapshots/${id}/tree?path=${encodeURIComponent(path)}`), (d) => [
@@ -599,11 +654,11 @@ function renderHealth() {
   const box = $("health"), scroll = box.scrollTop, wrong = S.health.filter((c) => c.level !== "ok"), fine = S.health.filter((c) => c.level === "ok");
   const kept = box.querySelector("#trend") || h("section", { id: "trend", class: "panel" });
   const row = (c) => {
-    const go = { details: ["See the job", () => openDrawer(c.run)], verify: ["Verify", () => attempt(submit({ kind: "verify", store: c.store }))], ingest: ["Back up now", () => attempt(submit({ kind: "ingest", store: c.store, source: c.source }))] }[c.fix];
-    const live = go && c.fix !== "details" && S.runs.some((r) => active(r) && r.spec.kind === c.fix && r.spec.store === c.store && (c.fix === "verify" || r.spec.source === c.source));
-    const plan = c.source && !["details"].includes(c.fix) && S.plans.find((p) => p.source === c.source && p.store === c.store);
+    const go = { details: ["See the job", () => openDrawer(c.run)], verify: ["Verify", () => attempt(submit({ kind: "verify", store: c.store }))], ingest: ["Back up now", () => attempt(submit({ kind: "ingest", client: c.client, store: c.store, source: c.source }))] }[c.fix];
+    const live = go && c.fix !== "details" && S.runs.some((r) => active(r) && r.spec.kind === c.fix && r.spec.store === c.store && (c.fix === "verify" || (r.spec.source === c.source && (r.spec.client || "") === (c.client || ""))));
+    const plan = c.source && !["details"].includes(c.fix) && S.plans.find((p) => p.client === (c.client || "") && p.source === c.source && p.store === c.store);
     return h("li", {}, sign(c.level), h("div", {}, h("p", {}, homely(c.title)), c.detail && h("p", { class: "soft" }, homely(c.detail)),
-      plan && h("button", { class: "link", onclick: () => attempt(api("POST", "/api/reminder", { Source: plan.source, Store: plan.store, Off: !plan.muted })) }, plan.muted ? "Remind me when it is old" : "Don't remind me about this folder")),
+      plan && h("button", { class: "link", onclick: () => attempt(api("POST", "/api/reminder", { Client: plan.client, Source: plan.source, Store: plan.store, Off: !plan.muted })) }, plan.muted ? "Remind me when it is old" : "Don't remind me about this folder")),
       go && h("button", { disabled: live, onclick: go[1] }, live ? "Working" : go[0]));
   };
   box.replaceChildren(h("div", {},
@@ -717,7 +772,7 @@ function newRoot() {
   return `${S.home}/doppel-practice/${t.getFullYear()}-${two(t.getMonth() + 1)}-${two(t.getDate())}-${two(t.getHours())}${two(t.getMinutes())}${two(t.getSeconds())}/files`;
 }
 function renderPractice() {
-  const root = practiceRoot, store = root.replace(/files$/, "store"), plan = S.plans.find((p) => p.source === root && p.store === store);
+  const root = practiceRoot, store = root.replace(/files$/, "store"), plan = S.plans.find((p) => !p.client && p.source === root && p.store === store);
   const steps = practiceSteps(root, store, plan), runs = S.runs.filter((r) => r.spec.source === root || r.spec.store === store).reverse();
   let at = 0, now = steps.length;
   steps.forEach((s, i) => {
@@ -731,7 +786,7 @@ function renderPractice() {
   const kept = box.querySelector("#fault-panel") || h("section", { id: "fault-panel", class: "panel" });
   box.replaceChildren(h("div", {},
     h("div", { class: "drawer-head" }, h("div", {}, h("h2", {}, "Practice"), h("p", { class: "soft" }, "Break a store and watch it recover. Everything stays in ", h("span", { class: "path" }, tidy(root.replace(/\/files$/, ""))), ".")), h("button", { "data-key": "p-test", onclick: testDialog }, "Make test data"), h("button", { onclick: () => box.close() }, "Close")),
-    h("ol", { class: "steps" }, steps.map((s, i) => {
+    h("ol", { class: "join" }, steps.map((s, i) => {
       const busy = s.live && active(s.live), wrong = s.live && !busy;
       return h("li", { class: i > now ? "later" : "" },
         h("div", {}, h("h3", {}, s.name), h("p", { class: "soft" }, s.ask),
@@ -805,15 +860,15 @@ function renderDrawer() {
   const r = drawerRun, x = r.result || {}, scroll = $("drawer").scrollTop, term = $("term"), pinned = !term || term.scrollTop + term.clientHeight > term.scrollHeight - 30, at = term ? term.scrollTop : 0;
   const cmd = r.command.map(quote).join(" ");
   const pre = h("pre", { class: "term", id: "term", tabindex: "0", "aria-label": "Output" }, (r.lines || []).map(termLine));
-  const s = r.spec, rows = [["Started", r.started ? when(r.started) : "Not yet"], ["Took", r.started ? dur(runTime(r)) : "\u2013"], s.source && ["Source", h("span", { class: "path" }, tidy(s.source))], s.store && ["Store", h("span", { class: "path" }, tidy(s.store))], s.to && ["Target", h("span", { class: "path" }, tidy(s.to))]];
+  const s = r.spec, rows = [["Started", r.started ? when(r.started) : "Not yet"], ["Took", r.started ? dur(runTime(r)) : "\u2013"], s.client && ["Machine", s.client], s.source && ["Source", h("span", { class: "path" }, s.client ? s.source : tidy(s.source))], s.store && ["Store", h("span", { class: "path" }, tidy(s.store))], s.to && ["Target", h("span", { class: "path" }, tidy(s.to))]];
   $("drawer").replaceChildren(h("div", {},
     h("div", { class: "drawer-head" }, h("div", {}, h("h2", {}, heading(r)), h("p", { class: r.status === "failed" ? "bad" : "soft" }, outcome(r))), h("button", { onclick: () => $("drawer").close() }, "Close")),
     r.watched && h("div", { id: "live" }, streamFor("drawer", r), h("div", { class: "track" }, h("i")), h("p", { class: "live-nums" })),
     facts(rows), numbers(r, x), chart(r),
     h("section", {}, h("h3", {}, "Output"), pre),
-    s.kind === "ingest" && x.took && breakdown("Where the time went", [["Opening the store", ns(x.open_store)], ["Loading the last snapshot", ns(x.load_previous)], ["Scanning folders", ns(x.walk)], ["Reading files", ns(x.read_files)], ["Writing the snapshot", ns(x.write_snapshot)], ["Saving the index", ns(x.checkpoint)]]),
+    s.kind === "ingest" && x.open_store != null && breakdown("Where the time went", [["Opening the store", ns(x.open_store)], ["Loading the last snapshot", ns(x.load_previous)], ["Scanning folders", ns(x.walk)], ["Reading files", ns(x.read_files)], ["Writing the snapshot", ns(x.write_snapshot)], ["Saving the index", ns(x.checkpoint)]]),
     x.stages && x.read > 0 && breakdown("What the workers did while reading files", [["Opening files", ns(x.stages.open)], ["Reading and chunking", ns(x.stages.read_chunk)], ["Hashing", ns(x.stages.hash)], ["Index lookups", ns(x.stages.index)], ["Appending to the log", ns(x.stages.append)], ["Waiting for fsync", ns(x.stages.fsync)], ["Checking for changes", ns(x.stages.check)], ["Idle", ns(x.stages.idle)]]),
-    h("section", {}, h("h3", {}, "Same thing in the terminal"), h("div", { class: "cmd" }, h("code", {}, cmd), h("button", { onclick: (e) => navigator.clipboard.writeText(cmd).then(() => { e.target.textContent = "Copied"; }, () => toast("Couldn't copy. Select the command instead.")) }, "Copy")))));
+    !s.client && h("section", {}, h("h3", {}, "Same thing in the terminal"), h("div", { class: "cmd" }, h("code", {}, cmd), h("button", { onclick: (e) => navigator.clipboard.writeText(cmd).then(() => { e.target.textContent = "Copied"; }, () => toast("Couldn't copy. Select the command instead.")) }, "Copy")))));
   if (r.watched) liveBlock(r);
   dropStreams();
   $("drawer").scrollTop = scroll;
@@ -836,7 +891,7 @@ function liveBlock(r) {
 function numbers(r, x) {
   const v = (y) => (r.result ? y : "\u2013");
   switch (r.spec.kind) {
-    case "ingest": return facts([["Files", v(num(x.files))], ["Skipped, unchanged", v(num(x.skipped))], ["Read", v(num(x.read))], ["Size read", v(bytes(x.bytes_read))], ["New data", v(bytes(x.new_bytes))], ["New chunks", v(num(x.new_chunks))], ["Double writes avoided", v(num(x.shared_in_flight))], ["fsyncs", v(num(x.fsyncs))], ["Errors", v(num(x.errors))]]);
+    case "ingest": return facts([["Files", v(num(x.files))], ["Skipped, unchanged", v(num(x.skipped))], ["Read", v(num(x.read))], ["Size read", v(bytes(x.bytes_read))], ["New data", v(bytes(x.new_bytes))], ["New chunks", v(num(x.new_chunks))], ...(r.spec.client ? [["Sent", v(bytes((x.sent_bytes || 0) + (x.list_bytes || 0)))], ["Requests", v(num(x.requests))], ["Errors", v(num(x.errors))]] : [["Double writes avoided", v(num(x.shared_in_flight))], ["fsyncs", v(num(x.fsyncs))], ["Errors", v(num(x.errors))]])]);
     case "restore": return facts([["Files", v(num(x.files))], ["Size", v(bytes(x.bytes))], ["Errors", v(num(x.errors))]]);
     case "gc": return facts([["Live", v(bytes(x.live_bytes))], ["Garbage", v(bytes(x.garbage_bytes))], ["Segments", v(num(x.segments))], ["Rewritten", v(num(x.compacted))], ["Copied", v(bytes(x.copied_bytes || 0))], [r.spec.dry_run ? "Would free" : "Freed", v(bytes((x.freed_bytes || 0) - (x.copied_bytes || 0)))]]);
     case "verify": return facts([["Chunks checked", v(num(x.records))], ["Damaged", v(num(x.bad))], ["Missing", v(num(x.missing))], ["Garbage records", v(num(x.garbage))]]);

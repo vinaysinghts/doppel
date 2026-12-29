@@ -256,6 +256,25 @@ opened ([`store.Open`](../internal/store/store.go#L129)).
 | Browse | `pickFolder` (app.js) | `browseFolders` (cmd/doppel/serve.go): one folder at a time, on the machine doppel runs on |
 | Type a path | `folderInput` (app.js) | `listFolders`: suggestions while typing |
 
+## 3l. Adding a client and backing it up
+
+1. **Add a client**: `POST /api/clients` → `Hub.Add` makes the token and saves its hash in
+   `clients.json`. `connectDialog` in `app.js` shows it once.
+2. On the client: `agent` asks for the token, takes a lock, `loop` checks the server with
+   `GET /v1/stores`, then asks `POST /v1/agent/next` again and again.
+3. On the server every request passes `admitClients` (`token.go`): the token becomes a
+   name (`Hub.ByToken`, `clients.As`), and only `clientRoutes` are open.
+4. `nextTask` (`internal/api/agent.go`) → `Hub.Poll` waits for a task.
+5. **Browse**: `browse` → `Hub.Do` → the agent's `browseAllowed` → one `Report` with the list.
+6. **Back up**: `runRequest.spec` → `clientPath` checks that the client is connected →
+   `jobs.Submit` → the job runs `remoteBackup` → `Hub.Do`.
+7. The agent's `start` → `work` → `backup`: `allowedIn` checks the folder, then `push` runs.
+   `reporter` sends its output every 400 ms, or every 2 s when it is quiet.
+8. `Hub.Report` hands each report to the waiting `Do`, which prints it as the job's own
+   output. The answer carries `stop` if someone pressed Stop.
+9. `createSnapshot` writes `Client: clients.Name(ctx)` into the snapshot. From then on
+   `readState` lists it under that machine.
+
 ## 4. Files at a glance
 
 | File | Package | Functions and types | Job |
@@ -270,6 +289,10 @@ opened ([`store.Open`](../internal/store/store.go#L129)).
 | `cmd/doppel/metrics.go` | `main` | `newServerMetrics`, `JobProgress`, `JobFinished`, `collectStores`, `collectRuntime`, `handler`, `measure` | What doppel reports to Prometheus (ADR 0017) |
 | `cmd/doppel/verify.go` | `main` | `verify` | Check every record in parallel, then every snapshot (ADR 0019) |
 | `cmd/doppel/push.go` | `main` | `push`, `client.do`, `findStore`, `sendFile` | Back up a folder through the API (ADR 0021) |
+| `cmd/doppel/agent.go` | `main` | `agent`, `agentRun.loop`, `work`, `backup`, `browseAllowed`, `allowedIn`, `reporter`, `remoteBackup`, `clientPath` | Lets a server browse and back up this machine; the server's side of such a backup (ADR 0029) |
+| `cmd/doppel/token.go` | `main` | `readToken`, `requireToken`, `clientRoutes`, `admitClients` | Who may do what |
+| `internal/clients/clients.go` | `clients` | `Hub`, `Open`, `Add`, `Remove`, `ByToken`, `List`, `Poll`, `Report`, `Do`, `As`, `Name` | The known machines, their tokens, and tasks for their agents |
+| `internal/api/agent.go` | `api` | `nextTask`, `report` | The two routes that only agents use |
 | `cmd/doppel/web/` | | `index.html`, `style.css`, `app.js` | The page: sections, dialogs, job details, chunk animation |
 | `cmd/doppel/restore.go` | `main` | `snapshots`, `pickSnapshot`, `restore`, `restoreFile` | List snapshots; restore files verified chunk by chunk | Store a folder as deduplicated chunks; inspect and verify the store |
 | `cmd/doppel/prof.go` | `main` | `profFlags`, `addProfFlags`, `start`, `writeProfile`, `runtimeAttrs` | Profilers behind flags, live pprof server, runtime health numbers (ADR 0012) |
@@ -467,6 +490,12 @@ Build tags pick one of each `*_linux.go` / `*_darwin.go` / `*_unix.go` /
 | `TestSpecMatchesRoutes` | api_test.go | openapi.json and the server list the same operations |
 | `TestGCBetweenUploadAndSnapshot` | api_test.go | 409 names the deleted chunk; sending it again works |
 | `TestSnapshotRefusesBadLists` | api_test.go | escaping paths, wrong sizes, cut-off lists: refused, no snapshot left |
+| `TestTaskGoesToItsClientOnly` | clients_test.go | another client neither gets nor can report on a task; a repeated report counts once |
+| `TestLostAnswersAndRestarts` | clients_test.go | a task whose answer was lost is sent again; one that a restarted agent forgot fails |
+| `TestClientBackup` | agent_test.go | same path on two machines stays apart; the second backup reads nothing; restores exactly |
+| `TestAgentKeepsToItsFolders` | agent_test.go | parent folders, `..` and symlinks don't lead out of `-allow` |
+| `TestClientTokenOpensLittle` | agent_test.go | a client's token is refused everywhere else, and after its removal |
+| `TestStopAClientBackup` | agent_test.go | Stop in the UI ends the push; a stopped agent fails the job with a reason |
 | `TestPushAndRestore` | push_test.go | push through an unreliable server restores exactly; the second push sends 0 bytes |
 | `TestParallelBackupsIntoOneStore` | parallel_test.go | 4 backups at once: no chunk stored twice, all restore exactly |
 | `TestBackupsInParallelButNotPastAWaitingGC` | jobs_test.go | later backups queue behind a waiting GC |

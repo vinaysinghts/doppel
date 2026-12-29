@@ -58,6 +58,7 @@ const (
 // Spec says what to run.
 type Spec struct {
 	Kind       string  `json:"kind"`
+	Client     string  `json:"client,omitempty"`   // machine that Source is on; empty: this one
 	Store      string  `json:"store"`              // empty for testdata
 	Source     string  `json:"source,omitempty"`   // ingest, testdata: folder; restore, forget: the snapshot's root, for display
 	Snapshot   string  `json:"snapshot,omitempty"` // restore, forget
@@ -84,6 +85,9 @@ func (s Spec) Args() []string {
 		return []string{s.Kind, "-to", s.Source, "-size", s.Size}
 	}
 	a := []string{s.Kind, "-store", s.Store}
+	if s.Kind == Ingest && s.Client != "" {
+		a = []string{"remote-backup", "-client", s.Client, "-store", s.Store}
+	}
 	switch s.Kind {
 	case Ingest:
 		if s.Full {
@@ -163,6 +167,7 @@ func (r *Run) summary() Run {
 
 // Plan is a source that is backed up to a store.
 type Plan struct {
+	Client string `json:"client,omitempty"` // machine that Source is on; empty: this one
 	Source string `json:"source"`
 	Store  string `json:"store"`
 }
@@ -411,7 +416,7 @@ func (m *Manager) Submit(s Spec) (Run, error) {
 		m.addStore(s.Store)
 	}
 	if s.Kind == Ingest {
-		p, known := Plan{s.Source, s.Store}, false
+		p, known := Plan{s.Client, s.Source, s.Store}, false
 		for _, q := range m.cfg.Plans {
 			known = known || q == p
 		}
@@ -450,6 +455,9 @@ func conflict(a, b Spec) bool {
 	touch := func(s Spec) string {
 		switch s.Kind {
 		case Ingest, Testdata:
+			if s.Client != "" {
+				return "" // a path on another machine
+			}
 			return s.Source
 		case Restore:
 			return s.To
@@ -621,6 +629,13 @@ func (m *Manager) line(r *Run, l Line) {
 		ID   string `json:"id"`
 		Line Line   `json:"line"`
 	}{r.ID, l})
+}
+
+// Changed tells the browsers to fetch the state again.
+func (m *Manager) Changed() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.publish("state", struct{}{})
 }
 
 // Cancel stops a queued or running job.

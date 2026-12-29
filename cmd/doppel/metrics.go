@@ -142,7 +142,7 @@ func (s *serverMetrics) JobFinished(r jobs.Run) {
 
 // onTestData reports whether a job worked on practice data only.
 func onTestData(s jobs.Spec) bool {
-	if s.Kind == jobs.Testdata || s.Kind == jobs.Damage || (s.Source != "" && practice.Folder(s.Source)) {
+	if s.Kind == jobs.Testdata || s.Kind == jobs.Damage || (s.Client == "" && s.Source != "" && practice.Folder(s.Source)) {
 		return true
 	}
 	snaps, err := snapshot.List(s.Store)
@@ -188,6 +188,10 @@ func collectStores(m *jobs.Manager, set *metrics.Set) {
 		if !readable[p.Store] {
 			continue // unknown, which is not the same as "never backed up"
 		}
+		labels := []string{"source", p.Source, "store", p.Store, "practice", strconv.FormatBool(p.Practice)}
+		if p.Client != "" {
+			labels = append(labels, "client", p.Client)
+		}
 		var last float64 // 0 = never: its age is then huge, so an age alert fires
 		var files, bytes float64
 		if n := len(p.Snapshots); n > 0 {
@@ -195,10 +199,10 @@ func collectStores(m *jobs.Manager, set *metrics.Set) {
 			last, files, bytes = float64(s.Time.Unix()), float64(s.Files), float64(s.Bytes)
 		}
 		if !p.Muted { // no age, so no alert about it
-			set.Gauge("doppel_backup_last_success_timestamp_seconds", "When the newest snapshot was taken; 0 = never.", last, "source", p.Source, "store", p.Store, "practice", strconv.FormatBool(p.Practice))
+			set.Gauge("doppel_backup_last_success_timestamp_seconds", "When the newest snapshot was taken; 0 = never.", last, labels...)
 		}
-		set.Gauge("doppel_backup_last_files", "Files in the newest snapshot.", files, "source", p.Source, "store", p.Store, "practice", strconv.FormatBool(p.Practice))
-		set.Gauge("doppel_backup_last_bytes", "Size of the newest snapshot before dedupe.", bytes, "source", p.Source, "store", p.Store, "practice", strconv.FormatBool(p.Practice))
+		set.Gauge("doppel_backup_last_files", "Files in the newest snapshot.", files, labels...)
+		set.Gauge("doppel_backup_last_bytes", "Size of the newest snapshot before dedupe.", bytes, labels...)
 	}
 
 	inState := map[string]float64{jobs.Queued: 0, jobs.Running: 0}

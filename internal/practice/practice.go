@@ -24,6 +24,9 @@ func Folder(dir string) bool {
 func Store(snaps []snapshot.Snapshot) (roots []string, ok bool) {
 	seen := map[string]bool{}
 	for _, s := range snaps {
+		if s.Client != "" {
+			return nil, false // its folder is elsewhere, so it can't be told
+		}
 		if seen[s.Root] {
 			continue
 		}

@@ -135,7 +135,7 @@ func ingest(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	// The previous snapshot of this root says which files can be skipped.
 	prev := map[string]manifest.Entry{}
-	prevSnap, havePrev, err := snapshot.Latest(*dir, root)
+	prevSnap, havePrev, err := snapshot.Latest(*dir, "", root)
 	if err != nil {
 		logger.Warn("could not list snapshots; reading every file", "err", err)
 		havePrev = false

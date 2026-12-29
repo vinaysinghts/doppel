@@ -7,6 +7,7 @@
 //	doppel gc        -store DIR [-min-garbage 0.2] [-dry-run]
 //	doppel serve     [-addr 127.0.0.1:7420] [-practice]   web UI for all stores, API and /metrics
 //	doppel push      [-server URL] -store ID|DIR PATH   back up through a server's API
+//	doppel agent     [-join URL] [-allow DIR]... let a server browse and back up this machine
 //	doppel testdata  -to DIR [-size 500MiB] [-copies 20] [-edited 20] | -to DIR -change 5 | -to DIR -add 50MiB
 //	doppel damage    -store DIR   break one byte of a store that holds only test data
 //	doppel logs      [-since 24h] [-run ID|last-failed] [-errors] [-bundle FILE.zip]
@@ -81,6 +82,10 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return logs(args[1:], stdout, stderr)
 	case "push":
 		return push(ctx, args[1:], stdout, stderr)
+	case "agent":
+		return agent(ctx, args[1:], stdout, stderr)
+	case "remote-backup": // a job of the server
+		return remoteBackup(ctx, args[1:], stdout, stderr)
 	case "serve":
 		return serve(ctx, args[1:], stdout, stderr)
 	default:

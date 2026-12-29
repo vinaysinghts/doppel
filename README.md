@@ -103,6 +103,22 @@ go run ./cmd/doppel push -full -store ~/doppel-store ~/Documents
 curl -s http://127.0.0.1:7420/v1/stores
 ```
 
+**Other machines.** In the UI, "Add a client" shows a command and a token. Run the command on
+the other machine and paste the token. Then you can browse and back up its folders from the UI.
+For any machine but the server's own, the server needs a token file and an open address:
+
+```bash
+openssl rand -hex 32 > ~/doppel-token
+go run ./cmd/doppel serve -addr 0.0.0.0:7420 -token-file ~/doppel-token
+```
+
+On the client, the first line connects it, and the second is enough from then on:
+
+```bash
+go run ./cmd/doppel agent -join http://SERVER:7420 -allow ~/Documents
+go run ./cmd/doppel agent
+```
+
 **Practice in the terminal.** `testdata` knows how much a perfect dedupe would store, and
 `damage` breaks one byte. It works only on stores that hold nothing but test data:
 
@@ -155,6 +171,8 @@ chart in a real cluster, where it kills the server in the middle of a backup.
 
 ## Not there yet
 
+- **Restoring to another machine.** A client can be browsed and backed up from the UI, but its
+  files are restored to a folder of the server.
 - **No TLS.** With a token, other machines can connect, but only a trusted network keeps
   it secret.
 - **One copy.** If the disk with the store is lost, so are its backups. Keep a second copy.

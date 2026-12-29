@@ -34,10 +34,12 @@ func forget(args []string, stdout, stderr io.Writer) int {
 	if *id != "" {
 		ids = []string{*id}
 	} else {
-		seen := map[string]int{} // per root, newest first
+		type folder struct{ client, root string }
+		seen := map[folder]int{} // newest first
 		for i := len(all) - 1; i >= 0; i-- {
-			seen[all[i].Root]++
-			if seen[all[i].Root] > *keep {
+			f := folder{all[i].Client, all[i].Root}
+			seen[f]++
+			if seen[f] > *keep {
 				ids = append(ids, all[i].ID)
 			}
 		}

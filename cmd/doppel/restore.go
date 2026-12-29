@@ -42,9 +42,17 @@ func snapshots(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "%-22s %-20s %10s %10s %10s  %s\n", "ID", "TIME", "FILES", "SIZE", "MANIFEST", "ROOT")
 	for _, s := range all {
 		fmt.Fprintf(stdout, "%-22s %-20s %10d %10s %10s  %s\n", s.ID, s.Time.Local().Format("2006-01-02 15:04:05"),
-			s.Files, units.Bytes(s.Bytes), units.Bytes(s.ManifestBytes), s.Root)
+			s.Files, units.Bytes(s.Bytes), units.Bytes(s.ManifestBytes), onClient(s.Root, s.Client))
 	}
 	return 0
+}
+
+// onClient names a folder, and its machine unless it is this one.
+func onClient(root, client string) string {
+	if client == "" {
+		return root
+	}
+	return root + " on " + client
 }
 
 // pickSnapshot resolves -snapshot: an ID, or "latest" (of -root if given).
