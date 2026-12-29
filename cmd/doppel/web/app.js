@@ -439,13 +439,16 @@ function clientDialog() {
 }
 // connectDialog is the only time a token is shown: the server keeps a hash.
 function connectDialog(got) {
-  const local = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+  // The page's own address is no good if it leads through a tunnel, such as a
+  // codespace's. S.listen is where this request reached the server itself.
+  const near = /^(127\.|localhost|\[::1\])/, tunnel = near.test(S.listen) && !near.test(location.hostname);
+  const local = near.test(S.listen), at = tunnel ? "http://" + S.listen : location.origin;
   dialog(h("form", { method: "dialog" }, h("h2", {}, "Connect " + got.name),
     h("ol", { class: "join" },
-      h("li", {}, h("p", {}, `Run this on ${got.name}. It needs the doppel program, nothing else.`), copyable("doppel agent -join " + location.origin, "command")),
+      h("li", {}, h("p", {}, `Run this on ${got.name}. It needs the doppel program, nothing else.`), copyable("doppel agent -join " + at, "command")),
       h("li", {}, h("p", {}, "Paste this token when it asks. It is shown only now."), copyable(got.token, "token"))),
     h("p", { class: "soft" }, "It then lets this server read your home folder there. To allow only some folders, add ", h("code", {}, "-allow ~/Documents"), "."),
-    local && h("p", { class: "notice" }, "This server only answers to its own machine, so for now the client can only be this same machine. For others, start it with ", h("code", {}, "doppel serve -addr 0.0.0.0:7420 -token-file FILE"), "."),
+    local && h("p", { class: "notice" }, "This address only works on the server's own machine, so for now the client can only be that same machine. For others, start the server with ", h("code", {}, "doppel serve -addr 0.0.0.0:7420 -token-file FILE"), "."),
     h("p", { id: "joined", class: "joined", role: "status", "data-client": got.name }, "Waiting for it to connect"),
     h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Close"))));
   renderJoined();

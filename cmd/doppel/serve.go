@@ -244,6 +244,9 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, hub *
 		st := readState(m)
 		st.Practice = practiceMode
 		st.Clients = hub.List()
+		if a, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+			st.Listen = a.String()
+		}
 		st.Host, _ = os.Hostname()
 		st.Health = checkHealth(st, time.Now(), fsyncWait.Quantile(0.99))
 		reply(w, 200, st)
@@ -612,6 +615,7 @@ type state struct {
 	Health   []check     `json:"health"`
 
 	Host    string         `json:"host"`
+	Listen  string         `json:"listen"` // address and port that the server listens on
 	Clients []clients.Info `json:"clients"`
 }
 

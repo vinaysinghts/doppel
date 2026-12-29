@@ -119,6 +119,13 @@ go run ./cmd/doppel agent -join http://SERVER:7420 -allow ~/Documents
 go run ./cmd/doppel agent
 ```
 
+**In a codespace** (or anywhere with Docker), containers can play the other machines. Each has
+its own name and files. Add a client called `laptop-a` in the UI, then:
+
+```bash
+deploy/clients/laptop.sh laptop-a
+```
+
 **Practice in the terminal.** `testdata` knows how much a perfect dedupe would store, and
 `damage` breaks one byte. It works only on stores that hold nothing but test data:
 
