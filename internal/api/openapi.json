@@ -1927,6 +1927,7 @@
            "type": "string"
           },
           "task": {
+           "type": "object",
            "nullable": true,
            "allOf": [
             {
