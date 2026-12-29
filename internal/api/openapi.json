@@ -1890,6 +1890,11 @@
     "in": "header",
     "name": "X-Doppel",
     "description": "Any value. Not a secret: other web pages can't send it, which keeps them from using this API through your browser."
+   },
+   "token": {
+    "type": "http",
+    "scheme": "bearer",
+    "description": "Only if the server was started with -token-file. Then every request needs it, and one without it gets 401. Basic authentication works too, with the token as the password."
    }
   },
   "schemas": {

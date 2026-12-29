@@ -1,0 +1,6 @@
+apiVersion: v2
+name: doppel
+description: Deduplicating backup server, and scheduled backups of volumes into it
+type: application
+version: 0.1.0
+appVersion: "0.1"

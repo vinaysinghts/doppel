@@ -655,6 +655,10 @@ func (m *Manager) Close() {
 			r.cancel()
 		}
 	}
+	for ch := range m.subs { // streams never end by themselves, and would hold up a shutdown
+		delete(m.subs, ch)
+		close(ch)
+	}
 	m.mu.Unlock()
 	m.wg.Wait()
 }
@@ -665,7 +669,11 @@ func (m *Manager) Close() {
 func (m *Manager) Subscribe() (<-chan Event, func()) {
 	ch := make(chan Event, 256)
 	m.mu.Lock()
-	m.subs[ch] = struct{}{}
+	if m.closing {
+		close(ch)
+	} else {
+		m.subs[ch] = struct{}{}
+	}
 	m.mu.Unlock()
 	return ch, func() {
 		m.mu.Lock()

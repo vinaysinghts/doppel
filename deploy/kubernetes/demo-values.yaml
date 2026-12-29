@@ -1,0 +1,2 @@
+backups:
+  - {name: photos, claim: photos-data, schedule: "0 2 * * *"}

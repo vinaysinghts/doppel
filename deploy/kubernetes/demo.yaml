@@ -1,0 +1,23 @@
+# A volume with test data, as if an application had written it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: photos-data}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 3Gi}}}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: make-photos}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: testdata
+          image: doppel:dev
+          args: [testdata, -to, /data/photos, -size, 600MiB]
+          env: [{name: DOPPEL_LOG_DIR, value: "off"}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: photos-data}}]

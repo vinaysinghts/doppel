@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -31,11 +32,19 @@ import (
 // it lacks. Bigger means fewer round trips; each worker holds one in memory.
 const pushBatch = 4 << 20
 
+// A server may be restarted in the middle of a push. These allow it about 40 s
+// to come back, which is enough for a pod to be replaced.
+const (
+	maxTries = 14
+	maxWait  = 5 * time.Second
+)
+
 // client talks to a doppel server.
 type client struct {
 	base string // http://host/v1/stores/ID
 	http *http.Client
-	try  int // attempts for one request
+	auth string // Authorization header, or ""
+	try  int    // attempts for one request
 
 	requests, retries atomic.Int64
 	sent, lists       atomic.Int64 // bytes of chunks, and of file names and dates
@@ -52,6 +61,9 @@ func (c *client) do(ctx context.Context, method, url, ctype string, body []byte,
 			return err
 		}
 		req.Header.Set("X-Doppel", "push")
+		if c.auth != "" {
+			req.Header.Set("Authorization", c.auth)
+		}
 		if ctype != "" {
 			req.Header.Set("Content-Type", ctype)
 		}
@@ -63,7 +75,7 @@ func (c *client) do(ctx context.Context, method, url, ctype string, body []byte,
 		c.retries.Add(1)
 		// Double the wait each time, and add chance, so that many clients
 		// turned away together don't all come back together.
-		wait := time.Duration(200<<try) * time.Millisecond
+		wait := min(time.Duration(200<<try)*time.Millisecond, maxWait)
 		select {
 		case <-time.After(wait/2 + rand.N(wait)):
 		case <-ctx.Done():
@@ -97,12 +109,12 @@ func (c *client) answer(req *http.Request, out any) error {
 }
 
 // findStore turns what the user typed, an ID or a folder, into an ID.
-func findStore(ctx context.Context, server, want string) (*client, error) {
+func findStore(ctx context.Context, server, auth, want string) (*client, error) {
 	u, err := url.Parse(server)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("-server %q is not an http:// address", server)
 	}
-	c := &client{try: 1, http: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}}
+	c := &client{try: 1, auth: auth, http: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}}}
 	var all struct{ Stores []api.Store }
 	base := strings.TrimSuffix(server, "/") + "/v1/stores"
 	if err := c.do(ctx, "GET", base, "", nil, &all); err != nil {
@@ -111,7 +123,7 @@ func findStore(ctx context.Context, server, want string) (*client, error) {
 	var names []string
 	for _, s := range all.Stores {
 		if s.ID == want || s.Path == want {
-			c.base, c.try = base+"/"+s.ID, 6
+			c.base, c.try = base+"/"+s.ID, maxTries
 			return c, nil
 		}
 		names = append(names, fmt.Sprintf("  %s  %s", s.ID, s.Path))
@@ -133,9 +145,10 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	server := fl.String("server", "http://127.0.0.1:7420", "address of doppel serve")
 	to := fl.String("store", "", "the server's store: its ID or folder")
 	full := fl.Bool("full", false, "read every file, even ones unchanged since the last snapshot")
+	tokenPath := fl.String("token-file", os.Getenv("DOPPEL_TOKEN_FILE"), "file with the server's token, if it wants one (or set DOPPEL_TOKEN_FILE)")
 	workers := fl.Int("workers", 0, "files sent at once (0 = one per CPU)")
 	if err := fl.Parse(args); err != nil || *to == "" || fl.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: doppel push [-server URL] [-full] -store ID|DIR PATH")
+		fmt.Fprintln(stderr, "usage: doppel push [-server URL] [-token-file FILE] [-full] -store ID|DIR PATH")
 		return 2
 	}
 	die := func(err error) int {
@@ -155,8 +168,16 @@ func push(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return die(err)
 		}
 	}
+	auth := ""
+	if *tokenPath != "" {
+		t, err := readToken(*tokenPath)
+		if err != nil {
+			return die(err)
+		}
+		auth = "Bearer " + t
+	}
 	start := time.Now()
-	c, err := findStore(ctx, *server, *to)
+	c, err := findStore(ctx, *server, auth, *to)
 	if err != nil {
 		return die(err)
 	}

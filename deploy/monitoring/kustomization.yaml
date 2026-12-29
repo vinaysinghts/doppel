@@ -1,0 +1,18 @@
+# The same alerts and dashboard as in compose.yml, for Kubernetes, next to a
+# release named doppel:
+#   kubectl -n doppel apply -k deploy/monitoring
+#   kubectl -n doppel port-forward svc/grafana 3000
+# History is lost with the pod. For real use, add volumes, or give the alerts
+# and the dashboard to the monitoring that the cluster has.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [kubernetes.yaml]
+configMapGenerator: # a changed file gets a new name, which restarts the pod
+  - name: prometheus
+    files: [prometheus.yml=prometheus/prometheus-kubernetes.yml, prometheus/alerts.yml]
+  - name: grafana-datasources
+    files: [grafana/provisioning/datasources/prometheus.yml]
+  - name: grafana-providers
+    files: [grafana/provisioning/dashboards/doppel.yml]
+  - name: grafana-dashboards
+    files: [grafana/dashboards/doppel.json]

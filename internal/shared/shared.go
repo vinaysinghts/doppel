@@ -44,7 +44,7 @@ type entry struct {
 
 // New returns an empty set that opens stores with open.
 func New(open func(dir string) (*store.Store, store.OpenReport, error)) *Stores {
-	return &Stores{open: open, slots: make(chan struct{}, runtime.NumCPU()), entries: map[string]*entry{}}
+	return &Stores{open: open, slots: make(chan struct{}, runtime.GOMAXPROCS(0)), entries: map[string]*entry{}}
 }
 
 // Handle is a borrowed store. Release it exactly once.

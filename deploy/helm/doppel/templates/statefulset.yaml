@@ -1,0 +1,88 @@
+# A StatefulSet, not a Deployment. A Deployment starts the new pod before the old
+# one is gone, and both would want the same store. A StatefulSet waits until the
+# old pod has really ended, and always gives the new one the same volume.
+#
+# One replica, and no setting for it: a store has one writer. A second replica
+# would get a volume of its own, so half of the backups would go to another
+# store, picked by chance.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "doppel.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ .Release.Name }}
+  selector:
+    matchLabels: {{- include "doppel.labels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels: {{- include "doppel.labels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+    spec:
+      automountServiceAccountToken: false # doppel never talks to Kubernetes
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532 # a new volume belongs to root; this lets doppel write
+        # Without this, every start goes over every file on the volume.
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: doppel
+          image: {{ include "doppel.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - -addr=0.0.0.0:7420
+            - -metrics-addr=0.0.0.0:7421
+            - -token-file=/etc/doppel/token
+            - -state=/data/state
+            - -store=/data/store
+            - -create-store
+            {{- if .Values.practice }}
+            - -practice
+            {{- end }}
+          env:
+            {{- include "doppel.goProcs" . | nindent 12 }}
+            - {name: GOMEMLIMIT, value: {{ .Values.goMemoryLimit | quote }}}
+          ports:
+            - {name: http, containerPort: 7420}
+            - {name: metrics, containerPort: 7421}
+          # The port opens only after the store was opened, which can take a while
+          # for a big one after a crash. Until this passes, the others wait.
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+            failureThreshold: 150
+          # Fails: restart. So it only asks if the process still answers. A full
+          # disk is not cured by a restart.
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          # Fails: no new requests, but no restart.
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext: {{- include "doppel.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: token, mountPath: /etc/doppel, readOnly: true}
+      volumes:
+        - name: token
+          secret: {secretName: {{ include "doppel.secret" . }}, defaultMode: 0440}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [{{ .Values.storage.accessMode }}]
+        {{- with .Values.storage.className }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources: {requests: {storage: {{ .Values.storage.size }}}}

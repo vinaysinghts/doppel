@@ -1,0 +1,9 @@
+# The same as prometheus.yml, but doppel is found by its service name.
+global:
+  scrape_interval: 10s
+  evaluation_interval: 30s
+rule_files: [alerts.yml]
+scrape_configs:
+  - job_name: doppel
+    static_configs:
+      - targets: ["doppel:7421"]

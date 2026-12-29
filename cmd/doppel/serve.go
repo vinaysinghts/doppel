@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/vinaysinghts/doppel/internal/api"
@@ -34,20 +35,31 @@ var webFiles embed.FS
 func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fl := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fl.SetOutput(stderr)
-	addr := fl.String("addr", "127.0.0.1:7420", "address to listen on; this machine only")
+	addr := fl.String("addr", "127.0.0.1:7420", "address to listen on; other than this machine only with -token-file")
 	stateDir := fl.String("state", "", "folder for job history (default: doppel in your user config folder)")
 	storeDir := fl.String("store", "", "also list this store; the UI remembers it from then on")
 	metricsAddr := fl.String("metrics-addr", "", "also serve /metrics, and nothing else, on this address; needed when Prometheus runs in a container")
+	tokenPath := fl.String("token-file", "", "file with a token that every request must bring; needed to listen for other machines")
+	create := fl.Bool("create-store", false, "make -store if it doesn't exist yet")
 	practiceMode := fl.Bool("practice", false, "offer test data, damage and faults in the UI and the API; they only work on test data")
 	if err := fl.Parse(args); err != nil || fl.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: doppel serve [-practice] [-addr 127.0.0.1:7420] [-store DIR] [-state DIR] [-metrics-addr 127.0.0.1:7421]")
+		fmt.Fprintln(stderr, "usage: doppel serve [-practice] [-addr 127.0.0.1:7420] [-token-file FILE] [-store DIR [-create-store]] [-state DIR] [-metrics-addr 127.0.0.1:7421]")
 		return 2
 	}
 	host, _, err := net.SplitHostPort(*addr)
-	if err != nil || !isLoopback(host) {
-		// The UI can read and overwrite any file this user can, and has no login.
-		fmt.Fprintf(stderr, "doppel: -addr %s: only 127.0.0.1, ::1 or localhost is allowed, because the UI has no login\n", *addr)
+	if err != nil || (!isLoopback(host) && *tokenPath == "") {
+		// The UI can read and overwrite any file this user can.
+		fmt.Fprintf(stderr, "doppel: -addr %s: without -token-file only 127.0.0.1, ::1 or localhost is allowed, because anyone who can reach the UI could use it\n", *addr)
 		return 2
+	}
+	var token *tokenFile
+	if *tokenPath != "" {
+		t, err := readToken(*tokenPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "doppel: %v\n", err)
+			return 2
+		}
+		token = &tokenFile{path: *tokenPath, token: t, checked: time.Now()}
 	}
 	if *stateDir == "" {
 		base, err := os.UserConfigDir()
@@ -78,6 +90,15 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "doppel: %v\n", err)
 			return 2
 		}
+		if *create && !store.Exists(p) {
+			h, err := stores.Borrow(ctx, p, shared.Together, 0)
+			if err != nil {
+				fmt.Fprintf(stderr, "doppel: %v\n", err)
+				return 1
+			}
+			h.Release()
+			fmt.Fprintf(stdout, "new store: %s\n", p)
+		}
 		m.AddStore(p)
 	}
 	ln, err := net.Listen("tcp", *addr)
@@ -102,21 +123,62 @@ func serve(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		go metricsSrv.Serve(mln)
 		fmt.Fprintf(stdout, "metrics: http://%s/metrics (anyone who can reach this address can read folder names and sizes)\n", mln.Addr())
 	}
-	srv := &http.Server{Handler: newHandler(m, mt, stores, *practiceMode), ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError), ReadHeaderTimeout: 5 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return ctx }} // ends event streams on Ctrl-C
+	var stopping atomic.Bool
+	srv := &http.Server{Handler: withProbes(&stopping, protect(mt, token, newHandler(m, mt, stores, *practiceMode))), ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelError), ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
 	fmt.Fprintf(stdout, "doppel UI: http://%s\njob history: %s\nCtrl-C stops the server and any running job\n", ln.Addr(), *stateDir)
 	<-ctx.Done()
+	// Stop in this order: no new work, end jobs, let requests finish, close the
+	// stores. What isn't finished is safe too, only slower to pick up again.
 	fmt.Fprintln(stdout, "stopping...")
+	stopping.Store(true)
 	m.Close()
-	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), stopWait)
 	defer cancel()
 	srv.Shutdown(stopCtx)
 	if metricsSrv != nil {
 		metricsSrv.Shutdown(stopCtx)
 	}
 	stores.Close()
+	fmt.Fprintln(stdout, "stopped")
 	return 0
+}
+
+// stopWait is how long requests may take to finish at the end. Kubernetes
+// kills a pod after its grace period, 60 s in our chart.
+const stopWait = 20 * time.Second
+
+// withProbes answers the two questions Kubernetes asks, without a token,
+// because it has none. They say nothing about the data.
+//
+//   - /healthz: is the process able to answer at all? If not, restart it.
+//   - /readyz: should it get requests? Not while it stops.
+//
+// Neither looks at the stores. A restart doesn't repair a full or unplugged
+// disk, it would only add an outage.
+func withProbes(stopping *atomic.Bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/healthz", r.URL.Path == "/readyz" && !stopping.Load():
+			fmt.Fprintln(w, "ok")
+		case r.URL.Path == "/readyz":
+			http.Error(w, "stopping", http.StatusServiceUnavailable)
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+// protect keeps strangers out: by token if there is one, else by accepting
+// this machine only. Refused requests are counted too: many of them mean that
+// someone is trying.
+func protect(mt *serverMetrics, token *tokenFile, h http.Handler) http.Handler {
+	if token == nil {
+		return mt.measure(guard(true, h))
+	}
+	// The token already stops DNS rebinding: a browser sends a password only to
+	// the site it was typed in for. So the server may have any name.
+	return mt.measure(requireToken(token, guard(false, h)))
 }
 
 func isLoopback(host string) bool {
@@ -129,16 +191,17 @@ func isLoopback(host string) bool {
 
 // guard keeps other web pages out. A page on any site can send requests to
 // 127.0.0.1 from the user's browser, so:
-//   - Host must name this machine (stops DNS rebinding: evil.com resolving here);
+//   - with localOnly, Host must name this machine (stops DNS rebinding: evil.com
+//     resolving here);
 //   - anything that changes state needs a custom header, which a foreign page
 //     can't send without a CORS preflight, and we never answer one.
-func guard(next http.Handler) http.Handler {
+func guard(localOnly bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
-		if !isLoopback(strings.Trim(host, "[]")) {
+		if localOnly && !isLoopback(strings.Trim(host, "[]")) {
 			http.Error(w, "unknown host", http.StatusForbidden)
 			return
 		}
@@ -251,7 +314,7 @@ func newHandler(m *jobs.Manager, mt *serverMetrics, stores *shared.Stores, pract
 		mux.HandleFunc(rt.Method+" "+rt.Path, rt.Handle)
 	}
 	mux.Handle("GET /metrics", mt.handler())
-	return mt.measure(guard(mux))
+	return mux
 }
 
 // events streams job updates as server-sent events: one-way, plain HTTP, and

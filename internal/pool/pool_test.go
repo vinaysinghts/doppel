@@ -82,7 +82,7 @@ func TestRunCancelReturnsAndLeaksNothing(t *testing.T) {
 }
 
 func TestSize(t *testing.T) {
-	if Size(0) != runtime.NumCPU() || Size(-1) != runtime.NumCPU() || Size(5) != 5 {
-		t.Fatal("Size: <= 0 must mean NumCPU, otherwise the value given")
+	if Size(0) != runtime.GOMAXPROCS(0) || Size(-1) != runtime.GOMAXPROCS(0) || Size(5) != 5 {
+		t.Fatal("Size: <= 0 must mean GOMAXPROCS, otherwise the value given")
 	}
 }

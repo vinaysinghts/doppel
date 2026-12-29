@@ -1,0 +1,8 @@
+.git
+.github
+.devcontainer
+bin
+docs
+deploy
+**/node_modules
+**/*.prof

@@ -1,0 +1,58 @@
+{{- range .Values.backups }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $.Release.Name }}-backup-{{ .name }}
+  labels: {{- include "doppel.labels" $ | nindent 4 }}
+spec:
+  schedule: {{ .schedule | quote }}
+  concurrencyPolicy: Forbid # a slow backup must not meet the next one
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      template:
+        metadata:
+          labels: {{- include "doppel.labels" $ | nindent 12 }}
+            app.kubernetes.io/component: backup
+            doppel-client: "true"
+        spec:
+          restartPolicy: Never # a new pod per try, so the logs of each are kept
+          automountServiceAccountToken: false
+          # No fsGroup here: it would change the group of the files we back up.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: {{ .runAsUser | default 65532 }}
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: push
+              image: {{ include "doppel.image" $ }}
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              args:
+                - push
+                - -server=http://{{ $.Release.Name }}:7420
+                - -token-file=/etc/doppel/token
+                - -store=/data/store
+                # Its own path for each volume: a backup is compared with the
+                # last one of the same path.
+                - /sources/{{ .name }}
+              env:
+                - {name: DOPPEL_LOG_DIR, value: "off"} # the pod's log has it
+                {{- include "doppel.goProcs" $ | nindent 16 }}
+                - {name: GOMEMLIMIT, value: 450MiB}
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {cpu: "1", memory: 512Mi}
+              securityContext: {{- include "doppel.containerSecurity" $ | nindent 16 }}
+              volumeMounts:
+                - {name: source, mountPath: /sources/{{ .name }}, readOnly: true}
+                - {name: token, mountPath: /etc/doppel, readOnly: true}
+          volumes:
+            - name: source
+              persistentVolumeClaim: {claimName: {{ .claim }}, readOnly: true}
+            - name: token
+              secret: {secretName: {{ include "doppel.secret" $ }}, defaultMode: 0444}
+{{- end }}

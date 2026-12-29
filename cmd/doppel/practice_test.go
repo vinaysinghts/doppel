@@ -134,7 +134,8 @@ func TestPracticeKeepsAwayFromRealData(t *testing.T) {
 	}
 
 	// Without -practice nothing of it exists, even on a practice store.
-	plain := httptest.NewServer(newHandler(m, newServerMetrics(m), nil, false))
+	mt := newServerMetrics(m)
+	plain := httptest.NewServer(protect(mt, nil, newHandler(m, mt, nil, false)))
 	defer plain.Close()
 	for _, k := range []string{"testdata", "damage"} {
 		if code, _ := call(t, plain, "POST", "/api/runs", map[string]any{"kind": k, "store": st, "source": filepath.Join(t.TempDir(), "x"), "size": "1MiB"}); code != 400 {

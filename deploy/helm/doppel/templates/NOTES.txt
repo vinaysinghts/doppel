@@ -1,0 +1,12 @@
+Open the UI:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }} 7420
+
+then http://127.0.0.1:7420 with any user name and this password:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "doppel.secret" . }} -o jsonpath='{.data.token}' | base64 -d
+{{ if .Values.backups }}
+Back up now instead of waiting for the schedule:
+
+  kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ .Release.Name }}-backup-{{ (first .Values.backups).name }} now
+{{ end }}

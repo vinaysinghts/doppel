@@ -1,0 +1,45 @@
+image:
+  repository: doppel
+  tag: dev
+  pullPolicy: IfNotPresent
+
+# The token that every request needs. Without a name of a secret (key "token"),
+# one is made up at the first install and kept at upgrades.
+existingSecret: ""
+
+storage:
+  size: 10Gi
+  className: "" # the cluster's default
+  # ReadWriteOnce lets several pods on one node use the volume; the lock file of
+  # the store then stops the second. If your storage has it, ReadWriteOncePod is
+  # stricter: Kubernetes itself allows one pod only.
+  accessMode: ReadWriteOnce
+
+resources:
+  requests: {cpu: 250m, memory: 256Mi}
+  # The index is in memory: about 71 bytes per chunk, 7 million chunks per
+  # 130 GB stored.
+  limits: {cpu: "2", memory: 1Gi}
+# Go tries to stay under this. Keep it about 10% below the memory limit: over
+# that one, Linux kills the process.
+goMemoryLimit: 900MiB
+
+# Time to finish at a stop. doppel itself gives up waiting after 20 s.
+terminationGracePeriodSeconds: 60
+
+# Test data, damage and faults (ADR 0025).
+practice: false
+
+# Scheduled backups of volumes in this namespace, for example:
+#   - name: photos
+#     claim: photos-data
+#     schedule: "0 2 * * *"
+#     runAsUser: 1000   # who may read the files; not root. Default 65532
+backups: []
+
+networkPolicy:
+  # Only pods with the label doppel-client=true may talk to doppel, and only
+  # those in this namespace may read its metrics. Needs a network plugin that
+  # enforces policies.
+  enabled: true
+  metricsNamespaces: [] # more namespaces that may read metrics, e.g. [monitoring]

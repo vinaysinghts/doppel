@@ -62,3 +62,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: npx --yes @redocly/cli@1.34.3 lint --extends=minimal internal/api/openapi.json
+
+  # The chart is only right if a real cluster runs it: a volume is backed up,
+  # the server's pod is killed in the middle, stopped, and upgraded.
+  kubernetes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: deploy/kubernetes/check.sh

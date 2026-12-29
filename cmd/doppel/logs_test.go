@@ -15,6 +15,9 @@ import (
 
 // Tests must not write to the user's own logs.
 func TestMain(m *testing.M) {
+	if os.Getenv("DOPPEL_TEST_MAIN") != "" { // a test started us as the real program
+		main()
+	}
 	os.Setenv(runlog.EnvDir, "off")
 	os.Exit(m.Run())
 }

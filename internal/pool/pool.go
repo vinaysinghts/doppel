@@ -17,7 +17,7 @@ import (
 // Size resolves a requested worker count: <= 0 means one per CPU.
 func Size(workers int) int {
 	if workers <= 0 {
-		return runtime.NumCPU()
+		return runtime.GOMAXPROCS(0) // not NumCPU: a container may be allowed fewer
 	}
 	return workers
 }
